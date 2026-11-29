@@ -15,7 +15,7 @@ import time
 from urllib.parse import urlsplit
 
 from . import api
-from .provision import Provisioner
+from .provision import Provisioner, seal_reply
 from .api import ack
 
 log = logging.getLogger("dorme-coord.http")
@@ -67,6 +67,30 @@ class Request:
         return host in ("127.0.0.1", "::1", "localhost")
 
 
+WIFI_SWITCH_HOLD_S = 120          # motion stays locked this long after a Wi-Fi change starts (maint.py)
+
+
+def compact_for_ble(op, result):
+    """Shapes the bulky admin replies so they fit one 512-byte BLE read; the app knows the short keys."""
+    if op == "wifi.diagnose":
+        return {"v": result.get("verdict"), "mac": result.get("mac"), "ip": (result.get("ipv4") or [None])[0],
+                "c": [[c["id"], c["ok"], "" if c["ok"] else c["text"][:90]] for c in result.get("checks", [])]}
+    if op == "wifi.pending_cert" or (op == "wifi.result" and result.get("cert")):
+        cert = result.get("cert") or {}
+        srv, pin = cert.get("server") or {}, cert.get("pin") or {}
+        out = {"ssid": result.get("ssid"), "cn": srv.get("cn"), "iss": (srv.get("issuer") or "")[:80],
+               "until": srv.get("not_after"), "names": (srv.get("dns_names") or [])[:3], "pin": pin.get("cn"),
+               "sha": pin.get("sha256"), "self": pin.get("self_signed"), "dm": cert.get("domain_matches"),
+               "dom": cert.get("domain"), "partial": cert.get("partial_chain")}
+        if op == "wifi.result":
+            out = dict({k: result.get(k) for k in ("ok", "reason", "message")}, cert=out)
+        return out
+    if op == "wifi.saved":
+        return {"saved": [[s["ssid"], s.get("priority", 0), s.get("security"), s.get("verified"), s.get("pinned")]
+                          for s in result.get("saved", [])][:12]}
+    return result
+
+
 class ApiServer:
     def __init__(self, coord, auth, host="0.0.0.0", port=8080, trust_loopback=False):
         self.coord = coord
@@ -93,10 +117,11 @@ class ApiServer:
             return True
         return bool(self.pair_open_until and now < self.pair_open_until)
 
-    async def ble_welcome(self, client_name):
-        """What a phone needs to reach the robot from anywhere, sealed into the Bluetooth pairing reply."""
+    async def ble_welcome(self, client_name, issue=True):
+        """What a phone needs to reach the robot from anywhere, sealed into the Bluetooth pairing reply.
+        issue=False (2026-11-29 resume): the phone keeps the token it already has."""
         net = self.coord.network_view()
-        welcome = {"v": 2, "token": self.auth.issue(client_name), "name": "DORM-E", "port": self.port,
+        welcome = {"v": 2, "token": self.auth.issue(client_name) if issue else "", "name": "DORM-E", "port": self.port,
                    "lan": (net.get("ipv4") or [])[:3], "ssid": net.get("wifi_ssid"),
                    "ts": (net.get("remote") or {}).get("name"), "tsip": ((net.get("remote") or {}).get("ips") or [])[:2]}
         admin = self.coord.admin
@@ -315,7 +340,8 @@ class ApiServer:
                             (req.peer or ("?",))[0], sorted(k for k in req.headers if k != "authorization"))
             self._require(source)
             await self._websocket(req, reader, writer, source)
-        elif p.startswith(("/api/v1/system", "/api/v1/network", "/api/v1/remote", "/api/v1/ble/")):
+        elif p.startswith(("/api/v1/system", "/api/v1/network", "/api/v1/remote", "/api/v1/ble/",
+                           "/api/v1/maintenance")):
             await self._admin_route(p, m, req, writer, source)
         elif p.startswith("/api/v1/"):
             raise HttpError(404, "No such endpoint")
@@ -356,18 +382,79 @@ class ApiServer:
         elif p == "/api/v1/network/wifi/result" and m == "GET":
             result = await self._admin_call(writer, "wifi.result")
             if result is not None:
+                await self.settle_hold(result)
                 await self._send_json(writer, 200, result)
         elif p == "/api/v1/network/wifi" and m == "POST":
             body = req.json()
-            args = {k: body[k] for k in ("ssid", "psk", "eap", "hidden", "priority", "connect", "force") if k in body}
+            args = {k: body[k] for k in ("ssid", "psk", "eap", "hidden", "priority", "connect", "force", "sae") if k in body}
+            if args.get("connect"):
+                self.coord.hold_maintenance("wifi", WIFI_SWITCH_HOLD_S, "Joining " + str(args.get("ssid"))[:32])
             result = await self._admin_call(writer, "wifi.add", **args)
             if result is not None:
+                await self.settle_hold()
                 await self._send_json(writer, 200, ack(None, True, result=result))
+            else:
+                self.coord.maint.release("wifi")
         elif p == "/api/v1/network/wifi/forget" and m == "POST":
             body = req.json()
             result = await self._admin_call(writer, "wifi.forget", ssid=body.get("ssid"), force=bool(body.get("force")))
             if result is not None:
                 await self._send_json(writer, 200, ack(None, True, result=result))
+        elif p == "/api/v1/network/diagnose" and m == "GET":
+            result = await self._admin_call(writer, "wifi.diagnose", timeout=45)
+            if result is not None:
+                await self._send_json(writer, 200, result)
+        elif p == "/api/v1/network/state" and m == "GET":
+            result = await self._admin_call(writer, "net.state")
+            if result is not None:
+                await self._send_json(writer, 200, dict(result, maintenance=self.coord.maint.view()))
+        elif p == "/api/v1/network/wifi/pending_cert" and m == "GET":
+            result = await self._admin_call(writer, "wifi.pending_cert")
+            if result is not None:
+                await self._send_json(writer, 200, result)
+        elif p == "/api/v1/network/wifi/trust" and m == "POST":
+            body = req.json()
+            self.coord.hold_maintenance("wifi", WIFI_SWITCH_HOLD_S, "Joining " + str(body.get("ssid"))[:32])
+            result = await self._admin_call(writer, "wifi.trust", ssid=body.get("ssid"), sha256=body.get("sha256"))
+            if result is not None:
+                await self.settle_hold()
+                await self._send_json(writer, 200, ack(None, True, result=result))
+            else:
+                self.coord.maint.release("wifi")
+        elif p == "/api/v1/network/wifi/priority" and m == "POST":
+            body = req.json()
+            result = await self._admin_call(writer, "wifi.priority", ssid=body.get("ssid"), priority=body.get("priority", 0))
+            if result is not None:
+                await self._send_json(writer, 200, ack(None, True, result=result))
+        elif p == "/api/v1/network/policy" and m == "POST":
+            result = await self._admin_call(writer, "net.policy", hotspot=req.json().get("hotspot"))
+            if result is not None:
+                await self._send_json(writer, 200, ack(None, True, result=result))
+        elif p == "/api/v1/network/hotspot" and m == "GET":
+            result = await self._admin_call(writer, "hotspot.info")
+            if result is not None:
+                await self._send_json(writer, 200, result)
+        elif p == "/api/v1/network/hotspot" and m == "POST":
+            body = req.json()
+            action = body.get("action")
+            if action not in ("start", "stop"):
+                raise HttpError(400, "action must be start or stop")
+            if action == "start":
+                minutes = max(1, min(60, int(body.get("minutes", 20))))
+                self.coord.hold_maintenance("hotspot", 90, "Starting the maintenance network")
+                result = await self._admin_call(writer, "hotspot.start", minutes=minutes)
+            else:
+                result = await self._admin_call(writer, "hotspot.stop")
+            if result is not None:
+                await self._send_json(writer, 200, ack(None, True, result=result))
+        elif p == "/api/v1/maintenance" and m == "GET":
+            await self._send_json(writer, 200, self.coord.maint.view())
+        elif p == "/api/v1/ble/resume" and m == "POST":
+            await self._ble_resume(req, writer)
+        elif p == "/api/v1/ble/cmd" and m == "POST":
+            await self._ble_command(req, writer)
+        elif p == "/api/v1/ble/netinfo" and m == "GET":
+            await self._send_json(writer, 200, await self.ble_netinfo())
         elif p == "/api/v1/system/restart" and m == "POST":
             result = await self._admin_call(writer, "service.restart", unit=req.json().get("unit"))
             if result is not None:
@@ -445,6 +532,7 @@ class ApiServer:
         elif p == "/api/v1/ble/result" and m == "GET":
             result = await self._admin_call(writer, "wifi.result")
             if result is not None:
+                await self.settle_hold(result)
                 await self._send_json(writer, 200, result)
         elif p == "/api/v1/ble/wifi" and m == "POST":
             try:
@@ -457,12 +545,111 @@ class ApiServer:
                                       ack(None, False, err if err in api.ACK_CODES else "BAD_REQUEST"))
                 return
             self.coord.hide_pairing()
-            args = {k: creds[k] for k in ("ssid", "psk", "eap", "hidden") if k in creds}
+            args = {k: creds[k] for k in ("ssid", "psk", "eap", "hidden", "sae", "priority") if k in creds}
+            self.coord.hold_maintenance("provisioning", WIFI_SWITCH_HOLD_S, "Bluetooth Wi-Fi setup")
             result = await self._admin_call(writer, "wifi.add", connect=True, **args)
             if result is not None:
+                await self.settle_hold()
                 await self._send_json(writer, 200, ack(None, True, result=result))
+            else:
+                self.coord.maint.release("provisioning")
         else:
             raise HttpError(404, "No such endpoint")
+
+    async def settle_hold(self, result=None):
+        """Release the Wi-Fi motion lock as soon as the switch has an outcome (else it expires by itself)."""
+        if result is None and self.coord.admin is not None:
+            reply = await self.coord.admin.call("wifi.result", timeout=5)
+            result = reply.get("result") if reply.get("ok") else None
+        if isinstance(result, dict) and result.get("ok") is not None:
+            self.coord.maint.release("wifi")
+            self.coord.maint.release("provisioning")
+
+    # ------------------------------------------------------------------ Bluetooth recovery (2026-11-29)
+    async def _ble_resume(self, req, writer):
+        """A phone that paired before re-opens a Bluetooth session with its token (provision.ble_resume)."""
+        body = req.json()
+        now = time.monotonic()
+        self.hello_times = [t for t in self.hello_times if now - t < 60] + [now]
+        if len(self.hello_times) > 20 or self.auth.clock() < self.auth.locked_until:
+            await self._send_json(writer, 429, ack(None, False, "LOCKED_OUT", "Too many tries. Wait a minute."))
+            return
+        try:
+            phone_pub = base64.b64decode(body.get("pub", ""), validate=True)
+        except (ValueError, TypeError):
+            raise HttpError(400, "pub must be base64")
+        sid = str(body.get("sid") or "")
+        entry = (self.auth.data.get("sessions") or {}).get(sid)
+        if len(phone_pub) != 32 or not entry:
+            await self._send_json(writer, 403, ack(None, False, "UNAUTHORIZED",
+                                                   "DORM-E does not know this phone. Pair with the code on its screen."))
+            return
+        welcome = await self.ble_welcome(entry.get("name") or "iPhone", issue=False)
+        blob = self.provisioner.ble_resume(phone_pub, entry["hash"], welcome)
+        await self._send_json(writer, 200, ack(None, True, result={"blob": base64.b64encode(blob).decode()}))
+
+    async def ble_netinfo(self):
+        """Public, small: what someone at the robot needs to register it or to see why it is offline."""
+        info = {"v": 1}
+        admin = self.coord.admin
+        if admin is not None:
+            st = await admin.call("net.state", timeout=5)
+            r = st.get("result") or {}
+            info.update(mac=r.get("mac"), st=r.get("state"), off=r.get("offline_s"), pol=r.get("policy"),
+                        ap=1 if r.get("state") == "hotspot" else 0)
+        net = self.coord.network_view()
+        info.update(ssid=net.get("wifi_ssid"), ip=(net.get("ipv4") or [None])[0],
+                    mt=1 if self.coord.maint.active() else 0)
+        info["mac"] = info.get("mac") or net.get("mac")
+        return {k: v for k, v in info.items() if v is not None}
+
+    BLE_OPS = {"wifi.status", "wifi.saved", "wifi.result", "wifi.pending_cert", "wifi.trust", "wifi.forget", "wifi.presets",
+               "wifi.priority", "wifi.diagnose", "net.state", "net.policy", "hotspot.start", "hotspot.stop",
+               "hotspot.info", "remote.up", "maintenance", "system.reboot"}
+
+    async def _ble_command(self, req, writer):
+        try:
+            blob = base64.b64decode(req.json().get("blob", ""), validate=True)
+        except (ValueError, TypeError):
+            raise HttpError(400, "blob must be base64")
+        request, key = self.provisioner.open_command(blob)
+        if request is None:
+            code = key
+            await self._send_json(writer, 403 if code in ("BAD_PIN", "UNAUTHORIZED") else 409,
+                                  ack(None, False, code if code in api.ACK_CODES else "BAD_REQUEST"))
+            return
+        reply = await self.run_ble_op(request)
+        sealed = seal_reply(key, reply)
+        await self._send_json(writer, 200, ack(None, True, result={"blob": base64.b64encode(sealed).decode()}))
+
+    async def run_ble_op(self, request):
+        """One sealed Bluetooth command -> {"ok", "result" | "error"} (compact: one BLE long read, 512 bytes)."""
+        op = request.get("op")
+        args = {k: v for k, v in request.items() if k != "op"}
+        if op not in self.BLE_OPS:
+            return {"ok": False, "error": "Not available over Bluetooth."}
+        if op == "maintenance":
+            return {"ok": True, "result": self.coord.maint.view()}
+        if op == "system.reboot" and args.get("confirm") is not True:
+            return {"ok": False, "error": "Confirm the restart."}
+        if op == "wifi.trust":
+            self.coord.hold_maintenance("provisioning", WIFI_SWITCH_HOLD_S, "Bluetooth Wi-Fi setup")
+        if op == "hotspot.start":
+            self.coord.hold_maintenance("hotspot", 90, "Starting the maintenance network")
+            args["minutes"] = max(1, min(60, int(args.get("minutes", 20))))
+        admin = self.coord.admin
+        if admin is None:
+            return {"ok": False, "error": "No admin helper on this robot."}
+        reply = await admin.call(op, timeout=45 if op == "wifi.diagnose" else 30, **args)
+        if not reply.get("ok"):
+            if op in ("wifi.trust", "hotspot.start"):
+                self.coord.maint.release("provisioning" if op == "wifi.trust" else "hotspot")
+            return {"ok": False, "error": (reply.get("error") or "Refused.")[:160]}
+        if op == "wifi.result":
+            await self.settle_hold(reply.get("result"))
+        elif op == "wifi.trust":
+            await self.settle_hold()
+        return {"ok": True, "result": compact_for_ble(op, reply.get("result") or {})}
 
     # ------------------------------------------------------------------ camera
     async def _snapshot(self, writer):

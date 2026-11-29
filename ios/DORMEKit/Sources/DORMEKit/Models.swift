@@ -412,6 +412,9 @@ public struct WifiStatus: Codable, Equatable, Sendable {
     public var signal: Int?
     public var ipv4: [String]?
     public var saved: [SavedNetwork]?
+    public var mac: String?            // 2026-11-29: the radio's fixed MAC (campus device registration)
+    public var macRandom: Bool?
+    public var hotspotActive: Bool?
 }
 
 public struct SavedNetwork: Codable, Equatable, Sendable, Identifiable {
@@ -419,6 +422,10 @@ public struct SavedNetwork: Codable, Equatable, Sendable, Identifiable {
     public var name: String
     public var ssid: String
     public var priority: Int?
+    public var security: String?       // password, wpa3, enterprise, open
+    public var verified: Bool?         // enterprise only: false = does not check the server certificate
+    public var pinned: Bool?           // enterprise certificate confirmed by the owner
+    public var lastUsed: Int?
 }
 
 /// GET /api/v1/network/wifi/scan
@@ -430,7 +437,8 @@ public struct VisibleNetwork: Codable, Equatable, Sendable, Identifiable {
     public var id: String { ssid }
     public var ssid: String
     public var signal: Int
-    public var security: String         // password, enterprise, open
+    public var security: String         // password, wpa3, enterprise, open
+    public var preset: NetworkPreset?   // 2026-11-29: known network described by the robot
 }
 
 // MARK: - Capabilities

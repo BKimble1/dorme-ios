@@ -92,23 +92,54 @@ struct SettingsView: View {
     }
 }
 
-/// The robot's Wi-Fi: current, saved and visible networks; add one with or without switching to it.
+/// The robot's Wi-Fi: current, saved and visible networks; add one with or without switching to it (rev 2026-11-29:
+/// MAC for campus registration, security of each saved network, order, connection check, maintenance network).
 struct WifiNetworksView: View {
     @Environment(RobotStore.self) private var store
     @State private var status: WifiStatus?
     @State private var visible: [VisibleNetwork] = []
     @State private var scanning = false
-    @State private var adding: String?
+    @State private var adding: WifiCredentials?
+    @State private var hotspot: HotspotInfo?
+    @State private var message: String?
 
     var body: some View {
         List {
+            Section {
+                LabeledContent("Network", value: status?.ssid ?? (status?.hotspotActive == true ? "Maintenance network" : "Not connected"))
+                if let ip = status?.ipv4?.first { LabeledContent("Address", value: ip) }
+                MacAddressRow(mac: status?.mac, registerURL: (visible.first { $0.ssid == status?.ssid }?.preset
+                                                              ?? visible.compactMap(\.preset).first)?.registerUrl)
+                if status?.macRandom == true {
+                    Text("This MAC is randomised, so campus registration will not stick. Re-add the network from this app (DORM-E now pins the fixed MAC).")
+                        .font(.footnote).foregroundStyle(Theme.warn)
+                }
+                NavigationLink("Check DORM-E's connection") { WifiDiagnosticsView() }
+            } header: { Text("This robot") }
             if let saved = status?.saved, !saved.isEmpty {
-                Section("Saved") {
-                    ForEach(saved) { n in
+                Section {
+                    ForEach(Array(saved.enumerated()), id: \.element.id) { index, n in
                         HStack {
-                            Text(n.ssid)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(n.ssid)
+                                if n.verified == false {
+                                    Text("Does not check the server certificate. Add it again to fix.")
+                                        .font(.caption).foregroundStyle(Theme.warn)
+                                } else if n.pinned == true {
+                                    Text("Certificate you confirmed").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
                             Spacer()
                             if n.ssid == status?.ssid { Image(systemName: "checkmark").foregroundStyle(Theme.good) }
+                            if index > 0 {
+                                Button("Move up") {
+                                    Task {
+                                        _ = await store.setWifiPriority(n.ssid, min(100, (saved.first?.priority ?? 0) + 1))
+                                        await load()
+                                    }
+                                }
+                                .buttonStyle(.borderless)
+                            }
                         }
                         .swipeActions {
                             if n.ssid != status?.ssid {
@@ -118,36 +149,66 @@ struct WifiNetworksView: View {
                             }
                         }
                     }
-                }
+                } header: { Text("Saved (tried top first)") }
             }
             Section {
                 ForEach(visible) { n in
-                    Button { adding = n.ssid } label: {
+                    Button { adding = credentials(for: n) } label: {
                         HStack {
                             Text(n.ssid).foregroundStyle(Theme.ink)
                             Spacer()
                             if n.security != "open" { Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary) }
-                            Image(systemName: n.signal > 66 ? "wifi" : (n.signal > 33 ? "wifi" : "wifi.exclamationmark"))
-                                .foregroundStyle(.secondary)
+                            Image(systemName: n.signal > 33 ? "wifi" : "wifi.exclamationmark").foregroundStyle(.secondary)
                         }
                     }
                 }
-                Button("Other network") { adding = "" }
+                Button("Other network") { adding = WifiCredentials(ssid: "", kind: .personal) }
             } header: {
                 HStack { Text("Nearby"); if scanning { ProgressView().controlSize(.small) } }
+            }
+            Section {
+                if hotspot?.active == true {
+                    LabeledContent("Maintenance network", value: hotspot?.ssid ?? "")
+                    Button("Stop it") { Task { _ = await store.maintenanceNetwork(start: false); await load() } }
+                } else {
+                    Button("Start maintenance network (20 min)") {
+                        Task {
+                            let ack = await store.maintenanceNetwork(start: true)
+                            message = ack.ok ? "DORM-E is leaving this Wi-Fi to start its own network. Join it from the device doing the update." : ack.message
+                        }
+                    }
+                    .disabled(hotspot?.policy == "off")
+                }
+                Picker("Start on its own", selection: Binding(get: { hotspot?.policy ?? "on_request" }, set: { value in
+                    Task { _ = await store.setHotspotPolicy(value); await load() }
+                })) {
+                    Text("Only when asked").tag("on_request")
+                    Text("After 2 min without Wi-Fi").tag("auto")
+                    Text("Never").tag("off")
+                }
+                if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+            } header: { Text("Maintenance network") } footer: {
+                Text("DORM-E's own Wi-Fi, for updates and firmware flashing where no other network works. Many campuses do not allow personal access points; ask campus IT first. Bluetooth recovery works without it.")
             }
         }
         .navigationTitle("Networks")
         .task { await load() }
         .refreshable { await load() }
-        .sheet(item: Binding(get: { adding.map(AddingNetwork.init) }, set: { adding = $0?.ssid })) { item in
-            AddNetworkSheet(ssid: item.ssid,
-                            enterprise: visible.first { $0.ssid == item.ssid }?.security == "enterprise") { await load() }
+        .sheet(item: Binding(get: { adding.map(AddingNetwork.init) }, set: { adding = $0?.creds })) { item in
+            AddNetworkSheet(creds: item.creds, preset: visible.first { $0.ssid == item.creds.ssid }?.preset) { await load() }
         }
+    }
+
+    private func credentials(for n: VisibleNetwork) -> WifiCredentials {
+        var c = WifiCredentials(ssid: n.ssid, kind: n.security == "enterprise" ? .enterprise :
+                                    (n.security == "open" ? .open : (n.security == "wpa3" ? .wpa3 : .personal)))
+        c.apply(n.preset)
+        return c
     }
 
     private func load() async {
         status = await store.wifiStatus()
+        hotspot = await store.hotspotInfo()
         scanning = true
         visible = await store.wifiScan()
         scanning = false
@@ -155,59 +216,120 @@ struct WifiNetworksView: View {
 }
 
 private struct AddingNetwork: Identifiable {
-    let ssid: String
-    var id: String { ssid }
+    let creds: WifiCredentials
+    var id: String { creds.ssid.isEmpty ? "_other" : creds.ssid }
 }
 
 struct AddNetworkSheet: View {
     @Environment(RobotStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    @State var ssid: String
-    @State var enterprise: Bool
+    @State var creds: WifiCredentials
+    var preset: NetworkPreset? = nil
     var done: () async -> Void
-    @State private var username = ""
-    @State private var password = ""
-    @State private var domain = ""
     @State private var joinNow = true
     @State private var message: String?
+    @State private var joining = false
+    @State private var cert: CertReview?
+    @State private var trusting = false
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Network name", text: $ssid).textInputAutocapitalization(.never).autocorrectionDisabled()
-                Toggle("Needs a username", isOn: $enterprise)
-                if enterprise {
-                    TextField("Username", text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
+                CredentialsForm(creds: $creds, preset: preset)
+                Section {
+                    Toggle("Switch to it now", isOn: $joinNow)
+                    if let problem = creds.problem { Text(problem).font(.footnote).foregroundStyle(.secondary) }
+                    if joining { HStack { ProgressView(); Text("DORM-E is joining") } }
+                    if let message { Text(message).foregroundStyle(.secondary) }
                 }
-                SecureField("Password", text: $password)
-                if enterprise {
-                    TextField("Server domain (e.g. school.edu)", text: $domain).textInputAutocapitalization(.never).autocorrectionDisabled()
+                if let cert {
+                    CertReviewView(cert: cert, busy: trusting) { trust(cert) }
                 }
-                Toggle("Switch to it now", isOn: $joinNow)
-                if let message { Text(message).foregroundStyle(.secondary) }
             }
             .navigationTitle("Add network")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        Task {
-                            let ack = await store.addWifi(ssid: ssid, password: password, username: enterprise ? username : nil,
-                                                          domain: enterprise ? domain : nil, joinNow: joinNow)
-                            password = ""
-                            if ack.ok {
-                                await done()
-                                dismiss()
-                            } else {
-                                message = ack.message
-                            }
-                        }
-                    }
-                    .disabled(ssid.isEmpty)
+                    Button("Save") { Task { await save() } }.disabled(creds.problem != nil || joining)
                 }
             }
         }
+    }
+
+    private func save() async {
+        let ack = await store.addWifi(creds, joinNow: joinNow)
+        creds.password = ""
+        guard ack.ok else { message = ack.message; return }
+        if !joinNow {
+            await done()
+            dismiss()
+            return
+        }
+        await follow()
+    }
+
+    /// Wait for the join; a new enterprise certificate comes back for review instead of being trusted silently.
+    private func follow() async {
+        joining = true
+        defer { joining = false }
+        for _ in 0..<30 {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let r = await store.wifiResult(), let ok = r.ok else { continue }
+            if ok {
+                message = "DORM-E joined \(r.ssid ?? creds.ssid). If the app loses it, the network may keep devices apart: use Bluetooth or remote access."
+                await done()
+            } else if r.reason == "CERT_UNTRUSTED" {
+                cert = await store.pendingCert()
+                message = r.message
+            } else {
+                message = r.message ?? "Could not join."
+            }
+            return
+        }
+        message = "DORM-E changed networks or stopped answering. If it joined another network, reconnect from the home screen."
+    }
+
+    private func trust(_ c: CertReview) {
+        trusting = true
+        Task {
+            let ack = await store.trustCert(ssid: c.ssid ?? creds.ssid, sha256: c.sha256)
+            trusting = false
+            if ack.ok {
+                cert = nil
+                await follow()
+            } else {
+                message = ack.message
+            }
+        }
+    }
+}
+
+/// GET /api/v1/network/diagnose over Wi-Fi.
+struct WifiDiagnosticsView: View {
+    @Environment(RobotStore.self) private var store
+    @State private var report: NetworkDiagnosis?
+    @State private var loading = false
+
+    var body: some View {
+        Form {
+            if let report {
+                DiagnosticsList(checks: report.checks, verdict: report.verdict, note: report.isolationNote)
+            } else if loading {
+                HStack { ProgressView(); Text("Checking (up to 30 s)") }
+            } else {
+                Text("No answer from DORM-E.")
+            }
+            Button("Check again") { Task { await load() } }.disabled(loading)
+        }
+        .navigationTitle("Connection check")
+        .task { await load() }
+    }
+
+    private func load() async {
+        loading = true
+        report = await store.wifiDiagnose()
+        loading = false
     }
 }
 

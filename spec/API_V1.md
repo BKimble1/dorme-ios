@@ -74,9 +74,9 @@ Robot → client also sends `{"type":"hello","client","state","capabilities"}` o
 
 `UNAUTHORIZED, BAD_REQUEST, UNKNOWN_COMMAND, RATE_LIMITED, LOCKED_OUT, BAD_PIN, NO_CODE, BUSY, NOT_OWNER, STALE,
 LINK_DOWN, NOT_READY, FAULT, PLUG, SHUTTING_DOWN, NETWORK_SHARED, TASK_ACTIVE, NO_TASK, UNAVAILABLE,
-CONFIRM_REQUIRED, NO_FAULT, REARM_REFUSED, MOVE_REFUSED, INTERNAL`. Texts: `pi/dorme_coord/api.py`.
-The app adds `TIMEOUT` and `OFFLINE` locally. Driving is refused, in order, for: shutting down, shared
-network, then (outside bench mode) link down, latched fault, charge plug, ESP32 not READY.
+CONFIRM_REQUIRED, NO_FAULT, REARM_REFUSED, MOVE_REFUSED, MAINTENANCE, CERT_UNTRUSTED, INTERNAL`. Texts: `pi/dorme_coord/api.py`.
+The app adds `TIMEOUT` and `OFFLINE` locally. Driving is refused, in order, for: shutting down, maintenance (Wi-Fi change, software update, ESP32
+flashing: section 11), shared network, then (outside bench mode) link down, latched fault, charge plug, ESP32 not READY.
 
 ## 6. Robot state document
 
@@ -135,3 +135,34 @@ frame test (spec 7b) and `rotation_verified` stays false.
 Service `6f1e0001-4c2b-4b7e-9d8a-d0a7e0b10001`:
 `…0002` status (read/notify, compact JSON ≤ 180 B: `v,n,sim,bv,esp,mo,bench,f,t,tp,s`),
 `…0003` setup (read: `{v,port,addrs,bonjour}`), `…0004` command (write: ASCII `STOP` only).
+
+## 11. Network provisioning and recovery (2026-11-29)
+
+Robot side: `pi/dorme_coord/netcfg.py` (rules), `admin.py` (root helper), `maint.py` (motion lock). App side:
+DORMEKit `NetworkModels.swift`, `Pairing.swift`. Report: `output/reports/NETWORK_PROVISIONING_2026-11-29.md`.
+
+Paired-app HTTP (bearer token):
+`GET /network/wifi` (adds `mac`, `mac_random`, `hotspot_active`; saved entries add `security`, `verified`, `pinned`,
+`last_used`), `POST /network/wifi` `{ssid, psk? | eap{identity,password,domain,method peap|ttls,phase2,anonymous?}?,
+sae?, hidden?, priority?, connect?}` (enterprise without `domain` is refused; a preset from the robot's `/etc/dorme/network_presets.json` fills domain/method;
+scan entries carry `preset {domain, eap, identity_hint, register_url, note}`),
+`GET /network/wifi/result` (`reason`: CERT_UNTRUSTED, AUTH_FAILED, JOIN_FAILED), `GET /network/wifi/pending_cert`,
+`POST /network/wifi/trust {ssid, sha256}` (sha256 of the certificate to pin, from pending_cert), `POST /network/wifi/priority
+{ssid, priority}`, `GET /network/diagnose`, `GET /network/state`, `POST /network/policy {hotspot: on_request|auto|off}`,
+`GET|POST /network/hotspot {action start|stop, minutes ≤ 60}`, `GET /maintenance`.
+State document: `network` adds `mac, state (online|searching|offline|hotspot), offline_s, hotspot_policy,
+hotspot_request_s`; new `maintenance {active, reasons[{reason, left_s, note}]}`.
+
+Motion lock: while any reason is held (internal `wifi`, `provisioning`, `hotspot`; file `/run/dorme-maint/lock.json`
+`update`, `esp-flash`), drives and motion tasks are refused with `MAINTENANCE`, motion in progress is stopped and
+`pi_ready` is withheld (the ESP32 then refuses new moves). Entries expire (≤ 2 h). A Wi-Fi hold is released as soon
+as the join has an outcome.
+
+BLE additions: pair characteristic also takes `phone key | 0x01 | sid (8 ASCII)` (resume with the existing token:
+key = HKDF-SHA256(X25519 | SHA-256(secret), salt phone|robot key, info `dorme-ble-resume-v1`); reply as pairing step 2).
+`…0009` sealed command (write, framed: phone key | nonce | AES-GCM(key, JSON, aad `dorme-cmd-v1`)), `…000a` sealed
+reply (read/notify: 1-byte ready, then `0x01 | nonce | AES-GCM` or `0x00 | {code}`, ≤ 512 B), `…000b` netinfo (read,
+public: `{v, mac, st, ssid, ip, off, pol, ap, mt}`). Sealed ops: wifi.status, wifi.saved, wifi.result,
+wifi.pending_cert, wifi.trust, wifi.forget, wifi.priority, wifi.diagnose, net.state, net.policy, hotspot.start,
+hotspot.stop, hotspot.info, remote.up, maintenance, system.reboot (confirm). Vector: `fixtures/ble_resume.json`.
+

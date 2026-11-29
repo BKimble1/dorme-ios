@@ -289,6 +289,72 @@ final class RobotStore {
         }
     }
 
+    // MARK: Network provisioning and recovery (2026-11-29)
+
+    /// True when this phone holds a DORM-E pairing, so it can reconnect over Bluetooth without the screen code.
+    var hasPairingToken: Bool {
+        Keychain.read(account: NetworkRobotClient.tokenAccount).flatMap(BLEPairing.tokenParts) != nil
+    }
+
+    /// Bluetooth recovery: re-open a session with this phone's existing pairing. nil = ready; else why not.
+    func resumeBluetooth(_ id: UUID) async -> String? {
+        guard let token = Keychain.read(account: NetworkRobotClient.tokenAccount) else {
+            return "This phone is not paired with DORM-E yet. Pair with the code on its screen."
+        }
+        switch await ble.resume(id, token: token) {
+        case .paired(let w):
+            if let ip = w.lan?.first { defaults.set(ip, forKey: "robot.lanIP") }
+            if let ap = w.ap {
+                defaults.set(ap.ssid, forKey: "robot.hotspotSSID")
+                defaults.set(ap.ip ?? "10.42.0.1", forKey: "robot.hotspotIP")
+                if let psk = ap.psk { Keychain.save(psk, account: "dorme.hotspot") }
+            }
+            bluetoothRobot = id
+            return nil
+        case .refused(_, let message):
+            return message
+        case .needCode:
+            return "Pair with the code on DORM-E's screen."
+        }
+    }
+
+    func addWifi(_ credentials: WifiCredentials, joinNow: Bool) async -> Ack {
+        guard let network else { return .failure(nil, "OFFLINE") }
+        var body = credentials.dictionary
+        body["connect"] = joinNow
+        return await network.post("api/v1/network/wifi", body: body, timeout: 30)
+    }
+
+    func wifiResult() async -> WifiResult? { await network?.getJSON("api/v1/network/wifi/result", as: WifiResult.self) }
+
+    func wifiDiagnose() async -> NetworkDiagnosis? {
+        await network?.getJSON("api/v1/network/diagnose", as: NetworkDiagnosis.self, timeout: 50)
+    }
+
+    func pendingCert() async -> CertReview? {
+        await network?.getJSON("api/v1/network/wifi/pending_cert", as: PendingCert.self).flatMap(CertReview.init(pending:))
+    }
+
+    func trustCert(ssid: String, sha256: String) async -> Ack {
+        await network?.post("api/v1/network/wifi/trust", body: ["ssid": ssid, "sha256": sha256], timeout: 20)
+            ?? .failure(nil, "OFFLINE")
+    }
+
+    func setWifiPriority(_ ssid: String, _ priority: Int) async -> Ack {
+        await network?.post("api/v1/network/wifi/priority", body: ["ssid": ssid, "priority": priority]) ?? .failure(nil, "OFFLINE")
+    }
+
+    func hotspotInfo() async -> HotspotInfo? { await network?.getJSON("api/v1/network/hotspot", as: HotspotInfo.self) }
+
+    func maintenanceNetwork(start: Bool, minutes: Int = 20) async -> Ack {
+        await network?.post("api/v1/network/hotspot", body: ["action": start ? "start" : "stop", "minutes": minutes])
+            ?? .failure(nil, "OFFLINE")
+    }
+
+    func setHotspotPolicy(_ policy: String) async -> Ack {
+        await network?.post("api/v1/network/policy", body: ["hotspot": policy]) ?? .failure(nil, "OFFLINE")
+    }
+
     /// The robot this phone paired with over Bluetooth (for Wi-Fi setup over Bluetooth).
     private(set) var bluetoothRobot: UUID?
 

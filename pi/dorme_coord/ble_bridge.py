@@ -14,6 +14,13 @@ GATT service DORM-E (UUIDs in api.py):
           the robot notifies one byte (1 ready, 0 refused) and the phone reads (long read, <= 512 bytes):
           0x01 | robot key | nonce | sealed welcome (token + addresses)   or   0x00 | {"code","message"} JSON
   networks read/notify  {"n":[[ssid, signal %, security letter], ...]} after a "SCAN" command (<= 500 bytes)
+  (2026-11-29, network provisioning and recovery)
+  pair    also takes  phone key (32) | 0x01 | session id (8 ASCII): a phone that paired before re-opens a session
+          with its token, no code on the screen (provision.ble_resume). Reply as step 2: 0x01 | sealed welcome.
+  sealedcmd   write  framed chunks: phone key | nonce | AES-GCM(session key, {"op", ...}) (provision.open_command)
+  sealedreply read/notify  1-byte ready, then long read: nonce | AES-GCM(reply)
+  netinfo read  {"mac", "st" (online/searching/offline/hotspot), "ssid", "ip", "off" (s), "ap", "pol", "mt"}: public,
+          so the MAC can be read for campus registration before DORM-E is on any network
 
 Nothing here can drive the robot. Wi-Fi details only open with the token from the robot's on-screen QR.
 Run: sudo python3 -m dorme_coord.ble_bridge [--api http://127.0.0.1:8080]
@@ -156,6 +163,23 @@ def pair_reply(reply):
     return b"\x00" + json.dumps(err, separators=(",", ":")).encode()
 
 
+def result_payload(res, limit=api.BLE_MAX_PAYLOAD):
+    """Wi-Fi join outcome for the result characteristic. CERT_UNTRUSTED details travel as a sealed command
+    (wifi.pending_cert), so this only says which step failed."""
+    out = {k: res.get(k) for k in ("ok", "ssid", "ipv4", "reason", "message") if res.get(k) is not None}
+    if not out:
+        return {"ok": None}
+    while len(json.dumps(out, separators=(",", ":")).encode()) > limit:
+        if out.get("message") and len(out["message"]) > 20:
+            out["message"] = out["message"][: max(20, len(out["message"]) - 40)]
+        elif out.get("ipv4") and len(out["ipv4"]) > 1:
+            out["ipv4"] = out["ipv4"][:1]
+        else:
+            out.pop("message", None)
+            break
+    return out
+
+
 def send_stop(base):
     req = urllib.request.Request(base + "/api/v1/stop", data=b"{}", method="POST",
                                  headers={"Content-Type": "application/json"})
@@ -284,7 +308,7 @@ def main():  # pragma: no cover - needs BlueZ
             pass
 
     cache = {"status": b'{"v":1}', "state": None, "result": b'{"ok":null}', "addrs": [],
-             "pair": b"\x00{}", "networks": b'{"n":[]}'}
+             "pair": b"\x00{}", "networks": b'{"n":[]}', "reply": b"\x00{}"}
     assembler = ChunkAssembler()
     pair_assembler = ChunkAssembler(limit=200)
     import threading
@@ -308,8 +332,12 @@ def main():  # pragma: no cover - needs BlueZ
             cache["pair"] = pair_reply({"code": "BAD_REQUEST"})
             pair_chr.notify(b"\x00")
             return
+        path = "/api/v1/ble/hello"
         if len(blob) >= 65 and blob[32] == 0:            # step 2: pub | 0x00 | proof(32)
             body = {"pub": base64.b64encode(blob[:32]).decode(), "proof": base64.b64encode(blob[33:65]).decode()}
+        elif len(blob) == 41 and blob[32] == 1:          # resume: pub | 0x01 | session id (8 hex)
+            body = {"pub": base64.b64encode(blob[:32]).decode(), "sid": blob[33:41].decode("ascii", "replace")}
+            path = "/api/v1/ble/resume"
         else:                                            # step 1: pub | name
             body = {"pub": base64.b64encode(blob[:32]).decode(), "name": blob[32:72].decode("utf-8", "replace")}
 
@@ -318,7 +346,7 @@ def main():  # pragma: no cover - needs BlueZ
                 reply = {"ok": False, "code": "UNAVAILABLE", "message": "Robot service not answering"}
             cache["pair"] = pair_reply(reply)
             pair_chr.notify(cache["pair"][:1])
-        in_background(lambda: post_json(args.api, "/api/v1/ble/hello", body), done)
+        in_background(lambda: post_json(args.api, path, body), done)
 
     def scan():
         def done(res):
@@ -340,7 +368,7 @@ def main():  # pragma: no cover - needs BlueZ
             pass
 
     def set_result(obj):
-        cache["result"] = json.dumps(obj, separators=(",", ":")).encode()[:api.BLE_MAX_PAYLOAD]
+        cache["result"] = json.dumps(result_payload(obj), separators=(",", ":")).encode()
         result_chr.notify(cache["result"])
 
     def poll_result(tries=[0]):
@@ -348,13 +376,13 @@ def main():  # pragma: no cover - needs BlueZ
             res = get_json(args.api, "/api/v1/ble/result")
         except (OSError, ValueError):
             res = {"ok": None}
-        if res.get("ok") is None and tries[0] < 55:
+        if res.get("ok") is None and tries[0] < 60:
             tries[0] += 1
             return True                      # keep polling every 2 s while the switch runs (join 30 s + rollback 40 s)
         tries[0] = 0
         if res.get("ok") is None:
             res = {"ok": False, "message": "No result after 110 s. If DORM-E's Wi-Fi did not change, try again."}
-        set_result({k: res.get(k) for k in ("ok", "ssid", "ipv4", "message") if res.get(k) is not None} or {"ok": None})
+        set_result(result_payload(res))
         return False
 
     def on_wifi(data):
@@ -372,6 +400,30 @@ def main():  # pragma: no cover - needs BlueZ
         else:
             set_result({"ok": False, "message": reply.get("message") or reply.get("code") or "Refused"})
 
+    cmd_assembler = ChunkAssembler(limit=700)
+
+    def on_sealed_cmd(data):
+        blob = cmd_assembler.feed(data)
+        if blob is None:
+            return
+        import base64
+
+        def done(reply):
+            if isinstance(reply, Exception) or not reply.get("ok"):
+                cache["reply"] = b"\x00" + json.dumps({"code": (reply.get("code") if isinstance(reply, dict) else None)
+                                                        or "UNAVAILABLE"}).encode()
+            else:
+                cache["reply"] = b"\x01" + base64.b64decode(reply["result"]["blob"])
+            reply_chr.notify(cache["reply"][:1])
+        in_background(lambda: post_json(args.api, "/api/v1/ble/cmd", {"blob": base64.b64encode(blob).decode()}), done)
+
+    def netinfo():
+        try:
+            data = json.dumps(get_json(args.api, "/api/v1/ble/netinfo"), separators=(",", ":")).encode()
+        except (OSError, ValueError):
+            data = b'{"v":1,"err":"coordinator"}'
+        return data[:api.BLE_MAX_PAYLOAD]
+
     svc_path = "/dorme/service0"
     status_chr = Characteristic(svc_path + "/char0", api.BLE_STATUS_UUID, ["read", "notify"], svc_path,
                                 reader=lambda: cache["status"])
@@ -385,8 +437,14 @@ def main():  # pragma: no cover - needs BlueZ
                               reader=lambda: cache["pair"], writer=on_pair)
     networks_chr = Characteristic(svc_path + "/char6", api.BLE_NETWORKS_UUID, ["read", "notify"], svc_path,
                                   reader=lambda: cache["networks"])
+    sealed_chr = Characteristic(svc_path + "/char7", api.BLE_SEALED_CMD_UUID, ["write"], svc_path,
+                                writer=on_sealed_cmd)
+    reply_chr = Characteristic(svc_path + "/char8", api.BLE_SEALED_REPLY_UUID, ["read", "notify"], svc_path,
+                               reader=lambda: cache["reply"])
+    netinfo_chr = Characteristic(svc_path + "/char9", api.BLE_NETINFO_UUID, ["read"], svc_path, reader=netinfo)
     app = App([Service(svc_path, api.BLE_SERVICE_UUID,
-                       [status_chr, setup_chr, cmd_chr, wifi_chr, result_chr, pair_chr, networks_chr])])
+                       [status_chr, setup_chr, cmd_chr, wifi_chr, result_chr, pair_chr, networks_chr,
+                        sealed_chr, reply_chr, netinfo_chr])])
     advert = Advert()
 
     reg = {"adv": None, "gatt": None}        # None = pending, True = accepted, str = BlueZ error

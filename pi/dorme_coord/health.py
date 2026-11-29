@@ -109,12 +109,27 @@ class SystemVitals:
         up = _read("/proc/uptime")
         d["uptime_s"] = int(float(up.split()[0])) if up else None
         d["wifi"] = await self._wifi()
+        d["recovery"] = self._recovery()
         d["services"] = await self._services()
         d["remote"] = await self._tailscale()
         self.data = d
 
+    @staticmethod
+    def _recovery():
+        """dorme-admin's network recovery state (/run/dorme-admin/net_state.json, root:dorme 0640), if fresh."""
+        raw = _read("/run/dorme-admin/net_state.json")
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError:
+            return {}
+        if not isinstance(data, dict) or time.time() - float(data.get("at") or 0) > 90:
+            return {}
+        return {k: data.get(k) for k in ("state", "offline_s", "policy", "hotspot_request_s", "mac")}
+
     async def _wifi(self):
         w = {"interface": "wlan0", "ssid": None, "signal_dbm": None, "ipv4": [], "connected": False}
+        mac = (_read("/sys/class/net/wlan0/address") or "").strip().lower()
+        w["mac"] = mac or None
         wl = _read("/proc/net/wireless")
         if wl:
             for line in wl.splitlines():

@@ -23,6 +23,7 @@ from .legacy import protocol as P
 from .motion import MotionArbiter
 from .tasks import TaskManager
 from . import health as H
+from .maint import LOCK_FILE, Maintenance
 from .screen import ScreenStore, STYLES as SCREEN_STYLES, MAX_SECONDS as MAX_SCREEN_SECONDS, summary as screen_summary
 
 log = logging.getLogger("dorme-coord")
@@ -84,13 +85,17 @@ class Coordinator:
         self._loops = []
         self._last_broadcast_key = None
         self._last_broadcast_at = 0.0
+        # 2026-11-29: maintenance lock (maint.py). Simulator keeps its lock file in the state dir.
+        self.maint = Maintenance(config.get("maint_lock") or (Path(config["state_dir"]) / "maint-lock.json" if sim
+                                                               else LOCK_FILE))
+        self._maint_was = False
 
     # =========================== lifecycle ===========================
     async def start(self):
         await self.link.start()
         loop = asyncio.get_running_loop()
         self._loops = [loop.create_task(self._lease_loop()), loop.create_task(self._ready_loop()),
-                       loop.create_task(self._face_and_state_loop())]
+                       loop.create_task(self._face_and_state_loop()), loop.create_task(self._maint_loop())]
         self.vitals.start()
         log.info("Coordinator up: mode=%s backend=%s bench=%s trust=%s", self.mode, self.link.name,
                  self.bench, self.config["network_trust"])
@@ -244,6 +249,8 @@ class Coordinator:
         """None if a drive/motion task may start now, else an ack code."""
         if self.off_reason:
             return "SHUTTING_DOWN"
+        if self.maint.active():
+            return "MAINTENANCE"     # provisioning, software update or ESP32 flashing (maint.py)
         if self.config["network_trust"] != "private":
             return "NETWORK_SHARED"
         if self.bench:
@@ -592,7 +599,7 @@ class Coordinator:
         """pi_ready is withheld in bench mode, so the ESP32 keeps MOT_EN low."""
         last = 0.0
         while True:
-            desired = not self.bench and not self.off_reason
+            desired = not self.bench and not self.off_reason and not self.maint.active()
             now = time.monotonic()
             if self.esp["linkd"] and (self._ready_sent != desired or now - last > 5):
                 reply = await self.link.request({"cmd": "ready", "value": desired})
@@ -602,6 +609,35 @@ class Coordinator:
                         await self.link.request({"cmd": "stop", "reason": "S"})
                     self._ready_sent, last = desired, now
             await asyncio.sleep(0.5)
+
+    async def _maint_loop(self):
+        """Entering maintenance stops anything moving and cancels motion tasks; drives are refused meanwhile."""
+        while True:
+            try:
+                active = self.maint.active()
+                if active and not self._maint_was:
+                    reasons = ", ".join(sorted(self.maint.reasons()))
+                    log.info("Maintenance on (%s): stopping motion", reasons)
+                    if self.esp["linkd"]:
+                        await self.link.request({"cmd": "stop", "reason": "S"})
+                    self._drop_motion(f"Maintenance ({reasons})")
+                    self.emit_event("maintenance", active=True, reasons=sorted(self.maint.reasons()))
+                    self.broadcast_state()
+                elif self._maint_was and not active:
+                    log.info("Maintenance off")
+                    self.emit_event("maintenance", active=False, reasons=[])
+                    self.broadcast_state()
+                self._maint_was = active
+            except Exception:
+                log.exception("maintenance loop")
+            await asyncio.sleep(0.25)
+
+    def hold_maintenance(self, reason, seconds, note=""):
+        """Internal maintenance reason (Wi-Fi switch, Bluetooth provisioning); the loop above stops motion."""
+        self.maint.hold(reason, seconds, note)
+        if self.arbiter.view() or (self.tasks.current and self.tasks.current.uses_motion
+                                   and self.tasks.current.state not in api.TASK_TERMINAL):
+            self._drop_motion(f"Maintenance ({reason})")
 
     async def _face_and_state_loop(self):
         while True:
@@ -718,6 +754,7 @@ class Coordinator:
                         if fresh else None),
             "peripherals": {"camera": cam, "audio": self.audio.status(), "ble": self.ble.status(), "sonar": sonar},
             "network": self.network_view(),
+            "maintenance": self.maint.view(),
             "health": self.health_view(),
             "not_measured": list(api.NOT_MEASURED),
         }
@@ -736,8 +773,13 @@ class Coordinator:
     def network_view(self):
         v = self.vitals.data
         w, r = v.get("wifi") or {}, v.get("remote") or {}
+        rec = v.get("recovery") or {}
         return {"trust": self.config["network_trust"], "wifi_ssid": w.get("ssid"), "wifi_dbm": w.get("signal_dbm"),
                 "ipv4": w.get("ipv4") or [], "ethernet_ipv4": w.get("ethernet_ipv4") or [],
+                # 2026-11-29: radio MAC for campus device registration, and the recovery state from dorme-admin
+                "mac": w.get("mac"), "state": rec.get("state") or ("online" if w.get("ssid") else None),
+                "offline_s": rec.get("offline_s"), "hotspot_policy": rec.get("policy"),
+                "hotspot_request_s": rec.get("hotspot_request_s"),
                 "remote": {"online": bool(r.get("online")), "name": r.get("name"), "ips": r.get("ips") or [],
                            "state": r.get("state")}}
 

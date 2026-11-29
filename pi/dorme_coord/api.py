@@ -68,6 +68,9 @@ ACK_CODES = {
     "NO_FAULT": "There is no fault to clear.",
     "REARM_REFUSED": "The motor controller refused to clear the fault.",
     "MOVE_REFUSED": "The motor controller refused the move.",
+    "MAINTENANCE": "Motors are locked while DORM-E changes networks, updates software or reflashes the motor "
+                   "controller.",
+    "CERT_UNTRUSTED": "Check and trust the network's certificate first.",
     "INTERNAL": "Internal error.",
 }
 
@@ -118,6 +121,10 @@ BLE_WIFI_UUID = "6f1e0005-4c2b-4b7e-9d8a-d0a7e0b10001"       # write: sealed Wi-
 BLE_RESULT_UUID = "6f1e0006-4c2b-4b7e-9d8a-d0a7e0b10001"     # read, notify: Wi-Fi setup outcome JSON
 BLE_PAIR_UUID = "6f1e0007-4c2b-4b7e-9d8a-d0a7e0b10001"       # write phone key, read sealed welcome (2026-11-26)
 BLE_NETWORKS_UUID = "6f1e0008-4c2b-4b7e-9d8a-d0a7e0b10001"   # read, notify: Wi-Fi networks the robot can see
+# 2026-11-29 network provisioning and recovery (provision.py: sealed commands; ble_bridge.py)
+BLE_SEALED_CMD_UUID = "6f1e0009-4c2b-4b7e-9d8a-d0a7e0b10001"  # write: sealed command, framed chunks
+BLE_SEALED_REPLY_UUID = "6f1e000a-4c2b-4b7e-9d8a-d0a7e0b10001"  # read, notify: sealed answer (long read)
+BLE_NETINFO_UUID = "6f1e000b-4c2b-4b7e-9d8a-d0a7e0b10001"    # read: MAC, network state (public, small)
 BLE_PAIR_WINDOW_S = 600   # Bluetooth pairing is open this long after the robot starts, or while no phone is paired
 BLE_MAX_PAYLOAD = 180   # bytes; fits a 185-byte ATT MTU that iOS normally negotiates
 

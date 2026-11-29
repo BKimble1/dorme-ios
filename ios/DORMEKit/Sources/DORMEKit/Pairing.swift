@@ -159,3 +159,72 @@ public struct BLEPairing: Sendable {
         return out
     }
 }
+
+// MARK: - Recovery for a phone that paired before, and sealed commands (2026-11-29, pi/dorme_coord/provision.py)
+
+/// A phone that already holds DORM-E's token ("sid.secret") re-opens a Bluetooth session without the screen code:
+/// key = HKDF-SHA256(ikm = X25519 shared | SHA-256(secret), salt = phone key | robot key, info "dorme-ble-resume-v1").
+/// Only the token holder can open the robot's reply or seal anything with that key. Sealed commands (Wi-Fi saved
+/// list, diagnostics, certificate trust, maintenance network) use the same session key with aad "dorme-cmd-v1".
+public extension BLEPairing {
+    static let resumeInfo = Data("dorme-ble-resume-v1".utf8)
+    static let commandInfo = Data("dorme-cmd-v1".utf8)
+
+    /// "sid.secret" -> the 8-character session id and SHA-256 of the secret (what the robot stores).
+    static func tokenParts(_ token: String) -> (sid: String, hash: Data)? {
+        guard let dot = token.firstIndex(of: ".") else { return nil }
+        let sid = String(token[..<dot])
+        let secret = String(token[token.index(after: dot)...])
+        guard sid.count == 8, sid.allSatisfy(\.isHexDigit), !secret.isEmpty else { return nil }
+        return (sid, Data(SHA256.hash(data: Data(secret.utf8))))
+    }
+
+    /// Written to the pair characteristic: phone key (32) | 0x01 | session id (8 ASCII).
+    func resumeHello(sid: String) -> Data {
+        var out = publicKey
+        out.append(1)
+        out.append(Data(sid.utf8))
+        return out
+    }
+
+    func resumeKey(robotPublic: Data, tokenHash: Data) throws -> SymmetricKey {
+        let robot = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: robotPublic)
+        let shared = try privateKey.sharedSecretFromKeyAgreement(with: robot)
+        var ikm = shared.withUnsafeBytes { Data($0) }
+        ikm.append(tokenHash)
+        var salt = publicKey
+        salt.append(robotPublic)
+        return HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: ikm), salt: salt, info: Self.resumeInfo,
+                                      outputByteCount: 32)
+    }
+
+    /// Opens robot key (32) | nonce (12) | sealed welcome from a resume. -> welcome (token empty) and session key.
+    func openResume(_ blob: Data, tokenHash: Data) throws -> (BLEWelcome, SymmetricKey) {
+        guard blob.count > 32 + 12 + 16 else { throw CryptoKitError.incorrectParameterSize }
+        let b = Data(blob)
+        let key = try resumeKey(robotPublic: Data(b.prefix(32)), tokenHash: tokenHash)
+        let box = try AES.GCM.SealedBox(combined: b.dropFirst(32))
+        let plain = try AES.GCM.open(box, using: key, authenticating: Self.resumeInfo)
+        return (try JSONDecoder().decode(BLEWelcome.self, from: plain), key)
+    }
+
+    /// phone key | nonce | AES-GCM(request JSON), for the sealed-command characteristic.
+    func sealCommand(_ plain: Data, key: SymmetricKey, nonce: AES.GCM.Nonce = AES.GCM.Nonce()) throws -> Data {
+        let box = try AES.GCM.seal(plain, using: key, nonce: nonce, authenticating: Self.commandInfo)
+        var out = publicKey
+        out.append(nonce.withUnsafeBytes { Data($0) })
+        out.append(box.ciphertext)
+        out.append(box.tag)
+        return out
+    }
+
+    func sealCommand(_ request: [String: Any], key: SymmetricKey) throws -> Data {
+        try sealCommand(JSONSerialization.data(withJSONObject: request), key: key)
+    }
+
+    /// nonce (12) | AES-GCM(reply JSON) -> the reply's JSON bytes.
+    static func openReply(_ blob: Data, key: SymmetricKey) throws -> Data {
+        let box = try AES.GCM.SealedBox(combined: Data(blob))
+        return try AES.GCM.open(box, using: key, authenticating: commandInfo)
+    }
+}

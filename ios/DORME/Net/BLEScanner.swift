@@ -13,6 +13,10 @@ enum DormeBLE {
     static let resultChar = CBUUID(string: "6f1e0006-4c2b-4b7e-9d8a-d0a7e0b10001")
     static let pairChar = CBUUID(string: "6f1e0007-4c2b-4b7e-9d8a-d0a7e0b10001")      // 2026-11-26
     static let networksChar = CBUUID(string: "6f1e0008-4c2b-4b7e-9d8a-d0a7e0b10001")
+    // 2026-11-29: sealed commands (recovery, diagnostics, certificate trust) and public network info
+    static let sealedCmdChar = CBUUID(string: "6f1e0009-4c2b-4b7e-9d8a-d0a7e0b10001")
+    static let sealedReplyChar = CBUUID(string: "6f1e000a-4c2b-4b7e-9d8a-d0a7e0b10001")
+    static let netinfoChar = CBUUID(string: "6f1e000b-4c2b-4b7e-9d8a-d0a7e0b10001")
 }
 
 /// Nearby discovery over Bluetooth LE: finds robots advertising the DORM-E service, reads their
@@ -36,6 +40,8 @@ final class BLEScanner {
         var canPair = false
         var wifiName: String?
         var wifiIP: String?
+        var netInfo: NetInfo?          // 2026-11-29: MAC, online/offline, maintenance (public characteristic)
+        var canCommand = false
         var lastSeen = Date()
     }
 
@@ -45,6 +51,7 @@ final class BLEScanner {
         var message: String?
         var ssid: String?
         var ipv4: String?
+        var reason: String?          // CERT_UNTRUSTED, AUTH_FAILED, JOIN_FAILED (2026-11-29)
     }
 
     private(set) var devices: [Nearby] = []
@@ -70,6 +77,9 @@ final class BLEScanner {
     @ObservationIgnored private var pairChars: [UUID: CBCharacteristic] = [:]
     @ObservationIgnored private var networkChars: [UUID: CBCharacteristic] = [:]
     @ObservationIgnored private var pairWaiters: [UUID: CheckedContinuation<Data, Never>] = [:]
+    @ObservationIgnored private var sealedChars: [UUID: CBCharacteristic] = [:]
+    @ObservationIgnored private var netinfoChars: [UUID: CBCharacteristic] = [:]
+    @ObservationIgnored private var replyWaiters: [UUID: CheckedContinuation<Data, Never>] = [:]
     /// Session keys from Bluetooth pairing; they seal the Wi-Fi password (DORMEKit BLEPairing).
     @ObservationIgnored private var sessions: [UUID: (pairing: BLEPairing, key: SymmetricKey)] = [:]
     @ObservationIgnored private var wantScan = false
@@ -168,6 +178,62 @@ final class BLEScanner {
         return refusal(reply)
     }
 
+    /// Recovery (2026-11-29): a phone that paired before re-opens a session with its token; no code on the screen.
+    func resume(_ id: UUID, token: String) async -> PairOutcome {
+        guard let parts = BLEPairing.tokenParts(token) else {
+            return .refused(code: "UNAUTHORIZED", message: "This phone has no DORM-E pairing yet.")
+        }
+        guard let p = peripherals[id], p.state == .connected, pairChars[id] != nil else {
+            return .refused(code: "NO_LINK", message: "Not connected to DORM-E over Bluetooth yet. Move closer and try again.")
+        }
+        let pairing = BLEPairing()
+        let reply = await exchange(id, pairing.resumeHello(sid: parts.sid))
+        if reply.first == 1, let opened = try? pairing.openResume(Data(reply.dropFirst()), tokenHash: parts.hash) {
+            sessions[id] = (pairing, opened.1)
+            pairedOverBluetooth.insert(id)
+            return .paired(opened.0)
+        }
+        return refusal(reply)
+    }
+
+    struct CommandReply {
+        var ok: Bool
+        var result: Any?
+        var error: String?
+    }
+
+    /// One sealed command over Bluetooth (robot side: http_server.py run_ble_op). Needs a Bluetooth session.
+    func command(_ id: UUID, _ request: [String: Any]) async -> CommandReply {
+        guard let session = sessions[id], let p = peripherals[id], p.state == .connected, let ch = sealedChars[id],
+              let sealed = try? session.pairing.sealCommand(request, key: session.key) else {
+            return CommandReply(ok: false, error: "Reconnect to DORM-E over Bluetooth first.")
+        }
+        replyWaiters[id]?.resume(returning: Data())
+        let reply: Data = await withCheckedContinuation { cont in
+            replyWaiters[id] = cont
+            writeFramed(sealed, to: ch, on: p)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 50_000_000_000)          // diagnostics can take ~30 s
+                if let waiter = self?.replyWaiters.removeValue(forKey: id) { waiter.resume(returning: Data()) }
+            }
+        }
+        guard reply.first == 1, let plain = try? BLEPairing.openReply(Data(reply.dropFirst()), key: session.key),
+              let obj = try? JSONSerialization.jsonObject(with: plain) as? [String: Any] else {
+            if reply.isEmpty { return CommandReply(ok: false, error: "DORM-E did not answer over Bluetooth.") }
+            let info = (try? JSONSerialization.jsonObject(with: Data(reply.dropFirst()))) as? [String: Any]
+            return CommandReply(ok: false, error: AckCode.message(info?["code"] as? String ?? "UNAVAILABLE"))
+        }
+        return CommandReply(ok: obj["ok"] as? Bool ?? false, result: obj["result"], error: obj["error"] as? String)
+    }
+
+    /// Re-read the public network info (MAC, online/offline).
+    func refreshNetInfo(_ id: UUID) {
+        guard let p = peripherals[id], let ch = netinfoChars[id] else { return }
+        p.readValue(for: ch)
+    }
+
+    func hasSession(_ id: UUID) -> Bool { sessions[id] != nil }
+
     /// Robots this phone holds a Bluetooth pairing session with (observable, unlike the keys themselves).
     private(set) var pairedOverBluetooth: Set<UUID> = []
 
@@ -229,18 +295,25 @@ final class BLEScanner {
 
     func clearResult(_ id: UUID) { results[id] = nil }
 
+    /// Results learned through a sealed wifi.result command (after a certificate trust, 2026-11-29).
+    func setResult(_ id: UUID, _ result: SetupResult) { results[id] = result }
+
     /// The link dropped (robot rebooted, out of range): forget its characteristics and connect again.
     fileprivate func lost(_ p: CBPeripheral) {
         commands[p.identifier] = nil
         wifiChars[p.identifier] = nil
         pairChars[p.identifier] = nil
         networkChars[p.identifier] = nil
+        sealedChars[p.identifier] = nil
+        netinfoChars[p.identifier] = nil
         scanning.remove(p.identifier)
         pairWaiters.removeValue(forKey: p.identifier)?.resume(returning: Data())
+        replyWaiters.removeValue(forKey: p.identifier)?.resume(returning: Data())
         if let i = devices.firstIndex(where: { $0.id == p.identifier }) {
             devices[i].canStop = false
             devices[i].canSetUpWifi = false
             devices[i].canPair = false
+            devices[i].canCommand = false
         }
         if results[p.identifier]?.ok == nil, results[p.identifier] != nil {
             results[p.identifier] = SetupResult(ok: false, message: "Bluetooth link lost. If DORM-E restarted, try again.")
@@ -296,6 +369,14 @@ final class BLEScanner {
             case DormeBLE.networksChar:
                 networkChars[p.identifier] = ch
                 if ch.properties.contains(.notify) { p.setNotifyValue(true, for: ch) }
+            case DormeBLE.sealedCmdChar:
+                sealedChars[p.identifier] = ch
+                if let i = devices.firstIndex(where: { $0.id == p.identifier }) { devices[i].canCommand = true }
+            case DormeBLE.sealedReplyChar:
+                if ch.properties.contains(.notify) { p.setNotifyValue(true, for: ch) }
+            case DormeBLE.netinfoChar:
+                netinfoChars[p.identifier] = ch
+                p.readValue(for: ch)
             default: break
             }
         }
@@ -303,6 +384,14 @@ final class BLEScanner {
 
     fileprivate func valueUpdated(_ p: CBPeripheral, _ ch: CBCharacteristic) {
         // pair / networks: a 1-byte notification means "ready"; the full value (up to 512 bytes) is then read
+        if ch.uuid == DormeBLE.sealedReplyChar, let data = ch.value {
+            if data.count <= 1 {
+                p.readValue(for: ch)
+            } else {
+                replyWaiters.removeValue(forKey: p.identifier)?.resume(returning: data)
+            }
+            return
+        }
         if ch.uuid == DormeBLE.pairChar || ch.uuid == DormeBLE.networksChar, let data = ch.value {
             if data.count <= 1 {
                 p.readValue(for: ch)
@@ -333,7 +422,10 @@ final class BLEScanner {
         } else if ch.uuid == DormeBLE.resultChar {
             results[p.identifier] = SetupResult(ok: obj["ok"] as? Bool, message: obj["message"] as? String,
                                                  ssid: obj["ssid"] as? String,
-                                                 ipv4: (obj["ipv4"] as? [String])?.first)
+                                                 ipv4: (obj["ipv4"] as? [String])?.first,
+                                                 reason: obj["reason"] as? String)
+        } else if ch.uuid == DormeBLE.netinfoChar {
+            devices[i].netInfo = NetInfo(json: obj)
         } else if ch.uuid == DormeBLE.setupChar {
             devices[i].addresses = obj["addrs"] as? [String] ?? []
             devices[i].port = obj["port"] as? Int
@@ -373,7 +465,8 @@ final class BLEScanner {
             for s in peripheral.services ?? [] where s.uuid == DormeBLE.service {
                 peripheral.discoverCharacteristics([DormeBLE.statusChar, DormeBLE.setupChar, DormeBLE.commandChar,
                                                     DormeBLE.wifiChar, DormeBLE.resultChar, DormeBLE.pairChar,
-                                                    DormeBLE.networksChar], for: s)
+                                                    DormeBLE.networksChar, DormeBLE.sealedCmdChar,
+                                                    DormeBLE.sealedReplyChar, DormeBLE.netinfoChar], for: s)
             }
         }
 

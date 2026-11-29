@@ -101,6 +101,8 @@ public struct Ack: Codable, Equatable, Sendable {
 public enum AckCode {
     public static let messages: [String: String] = [
         "UNAUTHORIZED": "Pair with the robot first.",
+        "MAINTENANCE": "Motors are locked while DORM-E changes networks, updates software or reflashes the motor controller.",
+        "CERT_UNTRUSTED": "Check and trust the network's certificate first.",
         "BAD_REQUEST": "The request was malformed.",
         "UNKNOWN_COMMAND": "The robot does not know this command.",
         "RATE_LIMITED": "Too many messages; slow down.",

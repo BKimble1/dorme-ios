@@ -223,3 +223,140 @@ def ble_seal_wifi(key, phone_pub, creds):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     nonce = os.urandom(12)
     return phone_pub + nonce + AESGCM(key).encrypt(nonce, json.dumps(creds).encode(), BLE_WIFI_AAD)
+
+
+# ---------------- 2026-11-29: recovery for a phone that is already paired, and sealed commands ----------------
+# A phone that paired before holds a bearer token "sid.secret"; the robot stores only SHA-256(secret). Both sides
+# mix that hash into the Bluetooth key, so a phone can re-open a session with no code on the screen (the screen may
+# be dark, or the robot may be in a bag) and nobody without the token learns anything:
+#   phone -> pub(32) | 0x01 | sid (8 ASCII hex)
+#   robot -> robot_pub(32) | nonce(12) | AES-GCM(key, welcome, aad "dorme-ble-resume-v1")
+#   key = HKDF-SHA256(ikm = X25519 shared | SHA-256(secret), salt = phone_pub | robot_pub, info "dorme-ble-resume-v1")
+# Only the token holder can open the welcome or seal anything with the key. The robot's key is fresh for every
+# resume, so old traffic cannot be replayed into a new session. A wrong guess costs the attacker nothing they can
+# use offline (the token hash is 256 bits).
+# Sealed commands (both session kinds) on characteristic 6f1e0009, answers on 6f1e000a:
+#   phone -> pub(32) | nonce(12) | AES-GCM(key, {"op": ..., args}, aad "dorme-cmd-v1")
+#   robot -> nonce(12) | AES-GCM(key, {"ok": true, "result": ...} or {"ok": false, "error": ...}, aad "dorme-cmd-v1")
+RESUME_INFO = b"dorme-ble-resume-v1"
+CMD_AAD = b"dorme-cmd-v1"
+
+
+def resume_key(shared, token_hash_hex, phone_pub, robot_pub):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=bytes(phone_pub) + bytes(robot_pub),
+                info=RESUME_INFO).derive(shared + bytes.fromhex(token_hash_hex))
+
+
+def _ble_resume(self, phone_pub, token_hash_hex, welcome, priv=None, nonce=None):
+    """-> robot_pub | nonce | sealed welcome, and keeps the session key for sealed Wi-Fi and commands."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    if not isinstance(phone_pub, (bytes, bytearray)) or len(phone_pub) != 32:
+        raise ValueError("phone key must be 32 bytes")
+    priv = priv or X25519PrivateKey.generate()
+    robot_pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    shared = priv.exchange(X25519PublicKey.from_public_bytes(bytes(phone_pub)))
+    key = resume_key(shared, token_hash_hex, phone_pub, robot_pub)
+    now = time.monotonic()
+    sessions = {k: v for k, v in getattr(self, "sessions", {}).items() if v[1] > now}
+    while len(sessions) >= 4:
+        sessions.pop(min(sessions, key=lambda k: sessions[k][1]))
+    sessions[bytes(phone_pub)] = (key, now + BLE_SESSION_S)
+    self.sessions = sessions
+    nonce = nonce or os.urandom(12)
+    body = json.dumps(welcome, separators=(",", ":")).encode()
+    return robot_pub + nonce + AESGCM(key).encrypt(nonce, body, RESUME_INFO)
+
+
+def _open_command(self, blob):
+    """-> (request dict, key) or (None, error code). A failed tag counts towards the pairing lockout."""
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    now = self.auth.clock()
+    if now < self.auth.locked_until:
+        return None, "LOCKED_OUT"
+    if not isinstance(blob, (bytes, bytearray)) or not 32 + 12 + 16 + 2 <= len(blob) <= 600:
+        return None, "BAD_REQUEST"
+    key = self._ble_session_key(blob[:32])
+    if key is None:
+        return None, "UNAUTHORIZED"
+    try:
+        req = json.loads(AESGCM(key).decrypt(bytes(blob[32:44]), bytes(blob[44:]), CMD_AAD))
+    except (InvalidTag, ValueError):
+        self.auth.note_failure(now)
+        return None, "BAD_PIN"
+    if not isinstance(req, dict) or not isinstance(req.get("op"), str):
+        return None, "BAD_REQUEST"
+    entry = self.sessions.get(bytes(blob[:32]))
+    if entry:                                          # use keeps the session alive
+        self.sessions[bytes(blob[:32])] = (entry[0], time.monotonic() + BLE_SESSION_S)
+    return req, key
+
+
+def seal_reply(key, obj, nonce=None, limit=512):
+    """nonce(12) | AES-GCM(reply). Shrinks lists in the reply until it fits one BLE long read."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    nonce = nonce or os.urandom(12)
+    body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode()
+    while len(body) + 28 > limit:
+        obj = _shrink(obj)
+        if obj is None:
+            obj = {"ok": False, "error": "Reply too large for Bluetooth; use the app over Wi-Fi."}
+            body = json.dumps(obj, separators=(",", ":")).encode()
+            break
+        body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode()
+    return nonce + AESGCM(key).encrypt(nonce, body, CMD_AAD)
+
+
+def _shrink(obj):
+    """Drop the last element of the longest list (or a bulky optional key); None when nothing is left to drop."""
+    res = obj.get("result") if isinstance(obj, dict) else None
+    if not isinstance(res, dict):
+        return None
+    for bulky in ("isolation_note", "last_result", "recovery", "issuer"):
+        if bulky in res:
+            res = dict(res)
+            res.pop(bulky)
+            return dict(obj, result=res)
+    lists = [(k, v) for k, v in res.items() if isinstance(v, list) and v]
+    if not lists:
+        return None
+    k, v = max(lists, key=lambda kv: len(json.dumps(kv[1])))
+    return dict(obj, result=dict(res, **{k: v[:-1], "truncated": True}))
+
+
+Provisioner.ble_resume = _ble_resume
+Provisioner.open_command = _open_command
+
+
+def phone_resume_hello(phone_priv, sid):
+    from cryptography.hazmat.primitives import serialization
+    pub = phone_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return pub + b"\x01" + sid.encode()
+
+
+def phone_open_resume(blob, phone_priv, token_secret):
+    """What the phone does with the resume reply (tests): -> (welcome, key)."""
+    import hashlib
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    robot_pub, nonce, sealed = blob[:32], blob[32:44], blob[44:]
+    phone_pub = phone_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    shared = phone_priv.exchange(X25519PublicKey.from_public_bytes(robot_pub))
+    key = resume_key(shared, hashlib.sha256(token_secret.encode()).hexdigest(), phone_pub, robot_pub)
+    return json.loads(AESGCM(key).decrypt(nonce, sealed, RESUME_INFO)), key
+
+
+def phone_seal_command(key, phone_pub, req, nonce=None):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    nonce = nonce or os.urandom(12)
+    return phone_pub + nonce + AESGCM(key).encrypt(nonce, json.dumps(req).encode(), CMD_AAD)
+
+
+def phone_open_reply(key, blob):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    return json.loads(AESGCM(key).decrypt(blob[:12], blob[12:], CMD_AAD))

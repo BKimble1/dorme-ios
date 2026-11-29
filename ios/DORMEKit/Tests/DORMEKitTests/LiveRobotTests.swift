@@ -85,4 +85,75 @@ final class LiveRobotTests: XCTestCase {
         let (again, _) = try await post(base + "/api/v1/ble/wifi", ["blob": sealed.base64EncodedString()])
         XCTAssertNotEqual(again, 200)
     }
+
+    private func get(_ url: String, token: String) async throws -> Data {
+        var req = URLRequest(url: URL(string: url)!)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return try await URLSession.shared.data(for: req).0
+    }
+
+    private func pairToken(_ base: String, _ pin: String) async throws -> String {
+        let (status, reply) = try await post(base + "/api/v1/pair", ["pin": pin, "client_name": "ci-network"])
+        XCTAssertEqual(status, 200, "\(reply)")
+        return try XCTUnwrap((reply["result"] as? [String: Any])?["token"] as? String)
+    }
+
+    /// 2026-11-29: a campus enterprise network over Wi-Fi: the robot refuses to trust an unknown campus certificate silently,
+    /// the app decodes it for review, and only the reviewed fingerprint is accepted.
+    func testEnterpriseCertificateReviewAgainstTheRobot() async throws {
+        guard let base = env["DORME_SIM_URL"], let pin = env["DORME_SIM_PIN"] else { throw XCTSkip("No simulator robot") }
+        let token = try await pairToken(base, pin)
+        let status = try DORMEJSON.decoder.decode(WifiStatus.self, from: try await get(base + "/api/v1/network/wifi", token: token))
+        XCTAssertNotNil(status.mac)
+        let scan = try DORMEJSON.decoder.decode(WifiScan.self, from: try await get(base + "/api/v1/network/wifi/scan", token: token))
+        let campus = try XCTUnwrap(scan.networks.first { $0.preset != nil }, "the robot described no known network")
+        var creds = WifiCredentials(ssid: campus.ssid, kind: .enterprise)
+        creds.apply(campus.preset)
+        creds.username = "ci_user"
+        creds.password = "not-a-real-password"
+        XCTAssertNil(creds.problem)
+        var body = creds.dictionary
+        body["connect"] = true
+        let (code, reply) = try await post(base + "/api/v1/network/wifi", body, token: token)
+        XCTAssertEqual(code, 200, "\(reply)")
+        let result = try DORMEJSON.decoder.decode(WifiResult.self, from: try await get(base + "/api/v1/network/wifi/result", token: token))
+        XCTAssertEqual(result.reason, "CERT_UNTRUSTED")
+        let pending = try DORMEJSON.decoder.decode(PendingCert.self, from: try await get(base + "/api/v1/network/wifi/pending_cert", token: token))
+        let cert = try XCTUnwrap(CertReview(pending: pending))
+        XCTAssertTrue(cert.domainMatches)
+        XCTAssertEqual(cert.domain, campus.preset?.domain)
+        let (wrong, _) = try await post(base + "/api/v1/network/wifi/trust", ["ssid": campus.ssid, "sha256": String(repeating: "0", count: 64)], token: token)
+        XCTAssertNotEqual(wrong, 200)
+        let (ok, okReply) = try await post(base + "/api/v1/network/wifi/trust", ["ssid": campus.ssid, "sha256": cert.sha256], token: token)
+        XCTAssertEqual(ok, 200, "\(okReply)")
+        let after = try DORMEJSON.decoder.decode(WifiResult.self, from: try await get(base + "/api/v1/network/wifi/result", token: token))
+        XCTAssertEqual(after.ok, true)
+        let diag = try DORMEJSON.decoder.decode(NetworkDiagnosis.self, from: try await get(base + "/api/v1/network/diagnose", token: token))
+        XCTAssertFalse(diag.checks.isEmpty)
+    }
+
+    /// 2026-11-29: Bluetooth recovery with the phone's existing pairing (no screen code), then a sealed command.
+    /// Uses the loopback endpoints the robot's BLE bridge calls, with the app's own crypto.
+    func testBluetoothResumeAndSealedCommand() async throws {
+        guard let base = env["DORME_SIM_URL"], let pin = env["DORME_SIM_PIN"] else { throw XCTSkip("No simulator robot") }
+        let token = try await pairToken(base, pin)
+        let parts = try XCTUnwrap(BLEPairing.tokenParts(token))
+        let pairing = BLEPairing()
+        let (status, reply) = try await post(base + "/api/v1/ble/resume",
+                                             ["pub": pairing.publicKey.base64EncodedString(), "sid": parts.sid])
+        XCTAssertEqual(status, 200, "\(reply)")
+        let blob = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap((reply["result"] as? [String: Any])?["blob"] as? String)))
+        let (welcome, key) = try pairing.openResume(blob, tokenHash: parts.hash)
+        XCTAssertEqual(welcome.token, "")
+        let sealed = try pairing.sealCommand(["op": "wifi.diagnose"], key: key)
+        let (cmdStatus, cmdReply) = try await post(base + "/api/v1/ble/cmd", ["blob": sealed.base64EncodedString()])
+        XCTAssertEqual(cmdStatus, 200, "\(cmdReply)")
+        let answer = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap((cmdReply["result"] as? [String: Any])?["blob"] as? String)))
+        XCTAssertLessThanOrEqual(answer.count + 1, 512)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: try BLEPairing.openReply(answer, key: key)) as? [String: Any])
+        XCTAssertEqual(obj["ok"] as? Bool, true, "\(obj)")
+        XCTAssertNotNil(BLEDiagnosis(obj["result"]))
+        let (bad, _) = try await post(base + "/api/v1/ble/resume", ["pub": pairing.publicKey.base64EncodedString(), "sid": "00000000"])
+        XCTAssertEqual(bad, 403)
+    }
 }

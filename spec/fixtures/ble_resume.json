@@ -1,0 +1,49 @@
+{
+ "phone_private_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+ "phone_public_hex": "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c",
+ "robot_public_hex": "18e182e27ef04c42c44b362fb921d86d8a03d4ca2839659c5258ec560af7ff16",
+ "sid": "a1b2c3d4",
+ "token_secret": "TOKEN-secret-part",
+ "token_hash_hex": "07b2467c7613214a6bb5860f29e21a1b9e3ad607b9bd707eb16fe42da5323af1",
+ "hello_hex": "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c016131623263336434",
+ "welcome_blob_hex": "18e182e27ef04c42c44b362fb921d86d8a03d4ca2839659c5258ec560af7ff16c8c9cacbcccdcecfd0d1d2d34e2be898b79fc1d09c66933b1a71797f65b950343b4f87823d12e3c3f43323fcb7b2b825e804a0fb7c101d47091520bdb3173f7aece7041dc2b12c45a76aab6656e42e502ff6b9e35bda55a1b56a786a92c45095eca0497416086c2b5f04219bbac3a8ee6105a32be09f703c6633166e2fc63a6650b84721849a375448a1a4b5b4171c5d95a470ff0719c488d2e859b5374316e9ae5330057ac38d1f37ce51474e5a035f2928b32ed3",
+ "welcome": {
+  "v": 2,
+  "token": "",
+  "name": "DORM-E",
+  "port": 8080,
+  "lan": [],
+  "ssid": null,
+  "ts": null,
+  "tsip": [],
+  "ap": {
+   "ssid": "DORM-E-AB12",
+   "psk": "abcdefgh2345",
+   "ip": "10.42.0.1"
+  }
+ },
+ "session_key_hex": "b12f8f9cf2d578bdc1b2cba2db2b8c6cb33fa2a805c577467f3608ace3f7b863",
+ "cmd_plain_utf8": "{\"op\": \"wifi.diagnose\"}",
+ "cmd_nonce_hex": "3c3d3e3f4041424344454647",
+ "cmd_blob_hex": "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c3c3d3e3f4041424344454647c3302aa7f0668a7b86bf25fc74e8add3ce53120ba5f78161b6672a46ecef70374348075d43b833",
+ "reply": {
+  "ok": true,
+  "result": {
+   "v": "No problem found on DORM-E's side",
+   "mac": "dc:a6:32:12:34:56",
+   "c": [
+    [
+     "radio",
+     true,
+     ""
+    ],
+    [
+     "associated",
+     false,
+     "Not on any network"
+    ]
+   ]
+  }
+ },
+ "reply_blob_hex": "505152535455565758595a5beb34d1b45be4842fcdab171e169cb3a470085f58ab95817d5bfc84a17864106f95e698cec3b9f78cfd4376f4b074f5bcc2045ef3059ebecad6a6b4ec88d43f67a6151b6aa6e0bb531d497c0ea463329f664c2ca478acbebe3d8458acd35cdf806ae4e6816c4e2b4f507fb42599229ee238220ba29ccfe0980e24633487a54c04c9f422582a6e523b0d370584791d0220c978206d91061fe0a51d7ce5ab41b1a9ab11d00c7b31e747408d"
+}
