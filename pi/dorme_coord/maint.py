@@ -118,14 +118,31 @@ class Maintenance:
                             for k, v in sorted(self.reasons().items())]}
 
 
-def main(argv=None):  # pragma: no cover - root CLI on the Pi
-    parser = argparse.ArgumentParser(description="DORM-E maintenance lock (no motion while held)")
+def parse_cli(argv):
+    """Options, then an optional `-- command...` (2026-11-29: an argparse REMAINDER positional swallowed the options
+    after the action, so `on --reason manual --minutes 2` silently became manual/30 min; found on the Pi)."""
+    argv = list(argv)
+    cmd = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    parser = argparse.ArgumentParser(description="DORM-E maintenance lock (no motion while held)",
+                                     usage="maint {status,on,off,run} [--reason R] [--minutes M] [--note N] [-- cmd ...]")
     parser.add_argument("action", choices=("status", "on", "off", "run"))
     parser.add_argument("--reason", default="manual", choices=REASONS)
     parser.add_argument("--minutes", type=float, default=30)
     parser.add_argument("--note", default="")
-    parser.add_argument("cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    args.cmd = cmd
+    if args.action == "run" and not cmd:
+        parser.error("run needs a command after --")
+    if args.action != "run" and cmd:
+        parser.error("only run takes a command")
+    return args
+
+
+def main(argv=None):  # pragma: no cover - root CLI on the Pi
+    args = parse_cli(sys.argv[1:] if argv is None else argv)
     if args.action == "status":
         print(json.dumps(read_lock(), indent=1))
         return 0
@@ -137,9 +154,7 @@ def main(argv=None):  # pragma: no cover - root CLI on the Pi
         clear_reason(args.reason)
         print(f"maintenance {args.reason} cleared")
         return 0
-    cmd = args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd
-    if not cmd:
-        parser.error("run needs a command after --")
+    cmd = args.cmd
     set_reason(args.reason, args.minutes * 60, args.note or " ".join(cmd)[:80])
     time.sleep(1.5)                 # the coordinator re-reads the file once a second; let it stop first
     try:
