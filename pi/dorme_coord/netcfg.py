@@ -45,7 +45,10 @@ EXAMPLE_PRESETS = {
                       "note": "Example preset (simulator)."},
 }
 PRESETS = dict(EXAMPLE_PRESETS)
-PRESET_KEYS = ("kind", "eap", "phase2", "domain", "identity_hint", "register_url", "note")
+PRESET_KEYS = ("kind", "eap", "phase2", "domain", "identity_hint", "register_url", "note", "band")
+# band: "bg" = 2.4 GHz only, "a" = 5 GHz only (2026-11-30: the Pi 4's radio was rejected by a campus network's
+# 5 GHz access points at association, before any sign-in, and joined at once on 2.4 GHz)
+BANDS = ("bg", "a")
 
 EAP_METHODS = {"peap": ("mschapv2",), "ttls": ("pap", "mschapv2")}
 DOMAIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+")
@@ -107,6 +110,8 @@ def load_presets(path=PRESETS_FILE, fallback=None):
                 continue
             if entry.get("register_url") and not entry["register_url"].startswith("https://"):
                 entry.pop("register_url")
+            if entry.get("band") and entry["band"] not in BANDS:
+                entry.pop("band")
         except NetError:
             continue
         out[ssid] = dict(entry, kind="enterprise")
@@ -161,6 +166,9 @@ def build_keyfile(conn_id, ssid, psk=None, eap=None, hidden=False, priority=0, s
              "cloned-mac-address=permanent"]          # campus registration matches the burned-in MAC
     if hidden:
         lines.append("hidden=true")
+    band = (preset_for(ssid) or {}).get("band")
+    if band in BANDS:
+        lines.append(f"band={band}")
     lines.append("")
     if eap:
         ca_path = CA_BUNDLE if eap["ca"] == "system" else eap["ca"]
