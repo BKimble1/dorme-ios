@@ -716,7 +716,7 @@ class Coordinator:
         cam = self.camera.status()
         cam.update(stream_path="/api/v1/camera/stream.mjpg" if self.camera.available() else None,
                    orientation="portrait", rotation_deg=self.config.get("camera_rotation_deg"),
-                   rotation_verified=False)
+                   rotation_verified=bool(self.config.get("camera_rotation_verified")))
         face_status = self.face.status()
         boot = self.esp["boot"] or {}
         return {
@@ -797,7 +797,7 @@ class Coordinator:
             "battery": {"voltage": True, "percent": False, "basis": "INA219 bus voltage at the logic rail"},
             "camera": {"stream_path": "/api/v1/camera/stream.mjpg", "snapshot_path": "/api/v1/camera/snapshot.jpg",
                        "orientation": "portrait", "rotation_deg": c.get("camera_rotation_deg"),
-                       "rotation_verified": False},
+                       "rotation_verified": bool(c.get("camera_rotation_verified"))},
             "ble": {"service_uuid": api.BLE_SERVICE_UUID, "status_uuid": api.BLE_STATUS_UUID,
                     "setup_uuid": api.BLE_SETUP_UUID, "command_uuid": api.BLE_COMMAND_UUID},
             "staleness": {"stale_after_ms": api.STALE_AFTER_MS, "offline_after_ms": api.OFFLINE_AFTER_MS},

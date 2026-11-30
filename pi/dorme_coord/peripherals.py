@@ -112,79 +112,177 @@ class SimCamera(CameraService):
             self.subscribers -= 1
 
 
-class RpiCamera(CameraService):
-    """OV5647 through rpicam-vid MJPEG. UNTESTED on DORM-E: the camera has not been fitted/run.
-    The picture is portrait (sensor turned 90 deg in A03); rpicam cannot rotate 90, so frames are
-    sent unrotated and `rotation_deg` (unknown until the bench test) tells the app how to turn them."""
-    kind = "rpicam"
+def parse_camera_list(text):
+    """`rpicam-hello --list-cameras` output -> (sensor or None, reason). Example line:
+    `0 : ov5647 [2592x1944 10-bit GBRG] (/base/soc/i2c0mux/i2c@1/ov5647@36)`."""
+    if "Available cameras" not in text or "No cameras available" in text:
+        return None, "No camera detected on the CSI port."
+    for line in text.split("Available cameras", 1)[1].splitlines():
+        head = line.strip()
+        if head[:1].isdigit() and " : " in head:
+            return head.split(" : ", 1)[1].split()[0].lower(), None
+    return None, "No camera detected on the CSI port."
 
-    def __init__(self, width=640, height=480, fps=8):
+
+class RpiCamera(CameraService):
+    """OV5647 through rpicam-vid MJPEG, one rpicam-vid shared by every viewer, started on the first viewer and
+    stopped when the last one leaves. The picture is portrait (sensor turned 90 deg in A03); rpicam can only
+    rotate 180, so frames go out unrotated and `rotation_deg` tells the app how to turn them.
+
+    2026-11-30 (camera bring-up): availability is decided while running, not once at start-up. The old start-up
+    check read status() before its background probe had finished, saw "Checking for a camera." and replaced
+    the camera with a permanent "unavailable" stub, so the app showed no camera whatever was plugged in.
+    rpicam-vid is restarted (with back-off) if it exits while someone is watching, and its last error is kept."""
+    kind = "rpicam"
+    PROBE_EVERY_S = 30          # while no camera is known
+    PROBE_EVERY_OK_S = 300      # while a camera is known and idle (never while streaming: the stream is the proof)
+    FRAME_TIMEOUT_S = 10        # a viewer gives up (and the app reconnects) after this long without a frame
+
+    def __init__(self, width=640, height=480, fps=8, quality=60, *, command=None, probe=None, extra_args=()):
         super().__init__()
-        self.width, self.height, self.fps = width, height, fps
+        self.width, self.height, self.fps, self.quality = width, height, fps, quality
+        self.extra_args = list(extra_args)
+        self._command = command          # tests: a fake rpicam-vid
+        self._probe_fn = probe or self._do_probe
         self._probe_at = 0.0
         self._probe = None
+        self._probing = False
         self._proc = None
         self._latest = None
+        self._latest_at = 0.0
         self._cond = asyncio.Condition()
         self._reader = None
+        self.frames_total = 0
+        self.restarts = 0
+        self.last_error = None
+        self._fps_window = []
+
+    @property
+    def clients(self):
+        return self.subscribers
 
     def _do_probe(self):
         if not sys.platform.startswith("linux"):
             return {"status": "unavailable", "reason": "Not a Raspberry Pi."}
         tool = shutil.which("rpicam-hello") or shutil.which("libcamera-hello")
-        if not shutil.which("rpicam-vid"):
+        if not shutil.which("rpicam-vid") or not tool:
             return {"status": "unavailable", "reason": "rpicam-apps is not installed."}
         try:
             out = subprocess.run([tool, "--list-cameras"], capture_output=True, text=True, timeout=8)
             text = out.stdout + out.stderr
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"status": "unavailable", "reason": f"Camera probe failed ({exc.__class__.__name__})."}
-        if "No cameras available" in text or ":" not in text.split("Available cameras")[-1]:
-            return {"status": "unavailable", "reason": "No camera detected on the CSI port."}
-        model = "ov5647" if "ov5647" in text.lower() else "unknown sensor"
-        return {"status": "available", "reason": None, "sensor": model}
+        sensor, reason = parse_camera_list(text)
+        if sensor is None:
+            return {"status": "unavailable", "reason": reason}
+        return {"status": "available", "reason": None, "sensor": sensor}
+
+    def _streaming(self):
+        return self._reader is not None and time.monotonic() - self._latest_at < 3
+
+    def _stats(self):
+        now = time.monotonic()
+        recent = [t for t in self._fps_window if now - t < 5]
+        return {"clients": self.subscribers, "streaming": self._streaming(),
+                "fps": round(len(recent) / 5, 1) if recent else 0.0, "frames": self.frames_total,
+                "restarts": self.restarts, "last_error": self.last_error,
+                "width": self.width, "height": self.height, "target_fps": self.fps}
 
     def status(self):
-        """Cached; the probe (rpicam-hello, up to 8 s) runs in a thread so it never stalls the event loop
-        (2026-11-26 build audit: it used to block drive holds and the stop path every 30 s)."""
+        """Never blocks: the probe (rpicam-hello, up to 8 s) runs in a thread (2026-11-26 build audit)."""
         import threading
         now = time.monotonic()
-        if (self._probe is None or now - self._probe_at > 30) and not getattr(self, "_probing", False):
+        if self._streaming():
+            return dict(self._probe or {}, status="available", reason=None, **self._stats())
+        known = self._probe is not None and self._probe.get("status") == "available"
+        due = self._probe is None or now - self._probe_at > (self.PROBE_EVERY_OK_S if known else self.PROBE_EVERY_S)
+        if due and not self._probing:
             self._probing, self._probe_at = True, now
 
             def probe():
                 try:
-                    self._probe = self._do_probe()
+                    self._probe = self._probe_fn()
                 finally:
                     self._probing = False
-            if sys.platform.startswith("linux"):
+            if sys.platform.startswith("linux") and self._command is None:
                 threading.Thread(target=probe, daemon=True).start()
             else:
                 probe()
-        return dict(self._probe or {"status": "unavailable", "reason": "Checking for a camera."})
+        base = dict(self._probe or {"status": "unavailable", "reason": "Checking for a camera."})
+        return dict(base, **self._stats())
+
+    def _cmd(self):
+        if self._command:
+            return list(self._command)
+        # --flush: write each frame out at once (latency). nice: the face, linkd and the coordinator come first.
+        return ["nice", "-n", "5", "rpicam-vid", "-t", "0", "--codec", "mjpeg", "--width", str(self.width),
+                "--height", str(self.height), "--framerate", str(self.fps), "--quality", str(self.quality),
+                "--nopreview", "--flush", *self.extra_args, "-o", "-"]
 
     async def _run(self):
-        cmd = ["rpicam-vid", "-t", "0", "--codec", "mjpeg", "--width", str(self.width),
-               "--height", str(self.height), "--framerate", str(self.fps), "--nopreview", "-o", "-"]
-        self._proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
-                                                          stderr=asyncio.subprocess.DEVNULL)
-        splitter = JpegSplitter()
+        backoff = 0.25
         try:
-            while True:
-                chunk = await self._proc.stdout.read(65536)
-                if not chunk:
-                    break
-                for frame in splitter.feed(chunk):
-                    async with self._cond:
-                        self._latest = frame
-                        self._cond.notify_all()
+            while self.subscribers > 0:
+                started = time.monotonic()
+                try:
+                    proc = await asyncio.create_subprocess_exec(*self._cmd(), stdout=asyncio.subprocess.PIPE,
+                                                                stderr=asyncio.subprocess.PIPE)
+                except OSError as exc:
+                    self.last_error = f"rpicam-vid did not start ({exc.__class__.__name__})."
+                    proc = None
+                if proc is not None:
+                    self._proc = proc
+                    err_tail = []
+
+                    async def read_err():
+                        async for line in proc.stderr:
+                            text = line.decode("utf-8", "replace").strip()
+                            if text:
+                                err_tail.append(text)
+                                del err_tail[:-6]
+                    err_task = asyncio.get_running_loop().create_task(read_err())
+                    splitter = JpegSplitter()
+                    try:
+                        while self.subscribers > 0:
+                            try:
+                                chunk = await asyncio.wait_for(proc.stdout.read(65536), self.FRAME_TIMEOUT_S)
+                            except asyncio.TimeoutError:
+                                self.last_error = "rpicam-vid sent no picture for %d s." % self.FRAME_TIMEOUT_S
+                                break
+                            if not chunk:
+                                break
+                            for frame in splitter.feed(chunk):
+                                now = time.monotonic()
+                                self.frames_total += 1
+                                self._fps_window.append(now)
+                                del self._fps_window[:-64]
+                                async with self._cond:
+                                    self._latest, self._latest_at = frame, now
+                                    self._cond.notify_all()
+                    finally:
+                        if proc.returncode is None:
+                            proc.terminate()
+                            try:
+                                await asyncio.wait_for(proc.wait(), 3)
+                            except asyncio.TimeoutError:
+                                proc.kill()
+                                await proc.wait()
+                        err_task.cancel()
+                        self._proc = None
+                    if self.subscribers > 0 and err_tail:
+                        self.last_error = err_tail[-1][:200]
                 if self.subscribers == 0:
                     break
+                # exited while someone is watching: restart with back-off, and let the probe look again
+                self.restarts += 1
+                # 0.5 s after a run that lasted, then 1, 2, 4, 8 s if it keeps failing at once
+                backoff = 0.5 if time.monotonic() - started > 30 else min(backoff * 2, 8.0)
+                self._probe_at = 0.0
+                await asyncio.sleep(backoff)
         finally:
-            if self._proc.returncode is None:
-                self._proc.terminate()
-            self._proc = None
             self._reader = None
+            async with self._cond:
+                self._cond.notify_all()
 
     async def frames(self):
         if not self.available():
@@ -193,10 +291,15 @@ class RpiCamera(CameraService):
         try:
             if self._reader is None:
                 self._reader = asyncio.get_running_loop().create_task(self._run())
+            # a frame older than 1 s (from an earlier viewer) is not sent: a snapshot must be current
+            last = self._latest if time.monotonic() - self._latest_at > 1 else None
             while True:
                 async with self._cond:
-                    await asyncio.wait_for(self._cond.wait(), 5)
-                    frame = self._latest
+                    try:
+                        await asyncio.wait_for(self._cond.wait_for(lambda: self._latest is not last), self.FRAME_TIMEOUT_S)
+                    except asyncio.TimeoutError:
+                        raise RuntimeError(self.last_error or "The camera stopped sending pictures.")
+                    frame = last = self._latest
                 yield frame
         finally:
             self.subscribers -= 1

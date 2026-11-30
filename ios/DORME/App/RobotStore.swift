@@ -124,6 +124,11 @@ final class RobotStore {
     /// default names: dorm-e.local on this network and dorm-e through Tailscale (MagicDNS).
     var candidateHosts: [String] {
         var list = discovery.hosts
+        // 2026-11-30: the address the robot reports over Bluetooth right now. On a campus network Bonjour does not
+        // cross subnets and the Wi-Fi address can change, so this is often the only current one.
+        for d in ble.devices where !d.simulated {
+            list.append(contentsOf: [d.netInfo?.ip, d.wifiIP].compactMap { $0 } + d.addresses)
+        }
         for key in ["robot.host", "robot.lanIP", "robot.remoteName", "robot.remoteIP"] {
             if let h = defaults.string(forKey: key), !h.isEmpty { list.append(h) }
         }

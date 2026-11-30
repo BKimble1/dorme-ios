@@ -670,6 +670,14 @@ class ApiServer:
             await self._send_json(writer, 503, {"error": cam.status().get("reason")})
             return
         boundary = "dormeframe"
+        sock = writer.get_extra_info("socket")
+        if sock is not None:        # 2026-11-30 latency: small send buffer, so a slow link drops frames instead of queueing them
+            try:
+                import socket as _socket
+                sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+                sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_SNDBUF, 128 * 1024)
+            except OSError:
+                pass
         writer.write((f"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={boundary}\r\n"
                       "Cache-Control: no-store\r\nConnection: close\r\n\r\n").encode())
         try:

@@ -38,8 +38,11 @@ DEFAULTS = {
     "audio_card_match": "USB",
     "camera_width": 640,
     "camera_height": 480,
-    "camera_fps": 8,
+    "camera_fps": 15,              # 2026-11-30 on the robot: rpicam-vid ~10 % of one core, ~2.7 Mbit/s at 640x480
+    "camera_quality": 60,           # MJPEG quality (rpicam-vid --quality); 2026-11-30
+    "camera_extra_args": [],        # extra rpicam-vid options, e.g. ["--rotation", "180"] or ["--hflip"]
     "camera_rotation_deg": None,    # unknown until the bench frame test (spec section 7b)
+    "camera_rotation_verified": False,   # set true only after the owner confirms which way is up
 }
 
 SIM_OVERRIDES = {

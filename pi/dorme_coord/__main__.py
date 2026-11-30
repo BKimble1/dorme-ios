@@ -52,8 +52,10 @@ def build(args, announce=print):
         sim = None
         link = LinkdBackend(config["linkd_socket"])
         face = FaceAdapter(config["face_state_dir"])
-        cam = RpiCamera(config["camera_width"], config["camera_height"], config["camera_fps"])
-        camera = cam if cam.status()["status"] == "available" else CameraService(cam.status()["reason"])
+        # 2026-11-30: always the real camera service; it decides availability while running (see RpiCamera).
+        camera = RpiCamera(config["camera_width"], config["camera_height"], config["camera_fps"],
+                           config.get("camera_quality", 60), extra_args=config.get("camera_extra_args") or ())
+        camera.status()                 # start the first probe now
         audio = AudioService(config["audio_card_match"])
         ble = BleStatus(config["ble_status_file"])
         mode = "hardware"

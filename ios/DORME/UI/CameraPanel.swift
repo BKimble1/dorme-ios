@@ -24,6 +24,7 @@ struct CameraPanel: View {
         .onAppear(perform: startIfNeeded)
         .onDisappear { stream.stop() }
         .onChange(of: camera?.status) { _, _ in startIfNeeded() }
+        .task { await keepStreaming() }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Camera")
     }
@@ -33,8 +34,9 @@ struct CameraPanel: View {
             if store.isDemo {
                 DemoCameraPicture()
             } else if let img = stream.image {
-                Image(uiImage: img).resizable().scaledToFill()
-                    .rotationEffect(.degrees(Double(cam.rotationDeg ?? 0)))
+                // 2026-11-30: turn the picture by its orientation flag (no pixel copy), so layout and cropping
+                // follow the turned picture; rotationEffect turned it after layout and mis-cropped 90/270.
+                Image(uiImage: Self.oriented(img, cam.rotationDeg)).resizable().scaledToFill()
             } else if case .failed(let why) = stream.status {
                 unavailable(why)
             } else {
@@ -46,15 +48,24 @@ struct CameraPanel: View {
     }
 
     private func unavailable(_ reason: String) -> some View {
-        // Black, as a camera with no picture looks. The reason is for VoiceOver only.
-        Image(systemName: "video.slash").font(.title2).foregroundStyle(.white.opacity(0.35))
-            .accessibilityLabel("No camera. \(reason)")
+        // Black, as a camera with no picture looks, with the reason in small type (2026-11-30: the owner could
+        // not tell why the camera was off; the reason had been for VoiceOver only).
+        VStack(spacing: 8) {
+            Image(systemName: "video.slash").font(.title2).foregroundStyle(.white.opacity(0.35))
+            Text(reason).font(.caption2).foregroundStyle(.white.opacity(0.5))
+                .multilineTextAlignment(.center).lineLimit(3).padding(.horizontal, 16)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("No camera. \(reason)")
     }
 
     @ViewBuilder private var badges: some View {
         HStack(spacing: 6) {
             if let cam = camera, cam.status == "simulated" || store.isDemo {
                 Pill(text: "Simulated", symbol: "sparkles", level: .simulated, filled: true)
+            }
+            if !store.isDemo, stream.image != nil, stream.status != .playing {
+                Pill(text: "Reconnecting", symbol: "arrow.clockwise")      // last picture shown is not live
             }
             if let cam = camera, cam.isUsable, cam.rotationVerified != true, !store.isDemo {
                 Pill(text: "Orientation unverified", symbol: "rotate.right")
@@ -65,7 +76,62 @@ struct CameraPanel: View {
     private func startIfNeeded() {
         guard !store.isDemo, let cam = camera, cam.isUsable, let path = cam.streamPath,
               let client = store.network, stream.status == .idle else { return }
+        streamClient = ObjectIdentifier(client)
+        startedAt = Date()
         stream.start(client.cameraRequest(path: String(path.drop(while: { $0 == "/" }))))
+    }
+
+    /// Clockwise degrees from the robot (`rotation_deg`) as a UIImage orientation.
+    static func oriented(_ img: UIImage, _ degrees: Int?) -> UIImage {
+        guard let cg = img.cgImage else { return img }
+        let o: UIImage.Orientation
+        switch ((degrees ?? 0) % 360 + 360) % 360 {
+        case 90: o = .right
+        case 180: o = .down
+        case 270: o = .left
+        default: return img
+        }
+        return UIImage(cgImage: cg, scale: img.scale, orientation: o)
+    }
+
+    @State private var streamClient: ObjectIdentifier?
+    @State private var startedAt = Date.distantPast
+    @State private var failures = 0
+
+    /// 2026-11-30: reconnect by itself. Before, a stream that failed or ended stayed failed until the camera's
+    /// status changed or the view was reopened. Checks every second while the panel is on screen:
+    /// failed -> retry after 1, 2, 4, 5 s; no new frame for 6 s, or still loading after 12 s -> restart;
+    /// a different connection to the robot -> restart on it; camera no longer usable -> stop.
+    private func keepStreaming() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !store.isDemo else { continue }
+            guard let cam = camera, cam.isUsable, cam.streamPath != nil, let client = store.network else {
+                if stream.status != .idle { stream.stop() }
+                continue
+            }
+            let now = Date()
+            switch stream.status {
+            case .idle:
+                startIfNeeded()
+            case .failed:
+                let wait = min(5.0, pow(2.0, Double(failures)))
+                if now.timeIntervalSince(startedAt) >= wait {
+                    failures += 1
+                    stream.stop()
+                    startIfNeeded()
+                }
+            case .loading:
+                if now.timeIntervalSince(startedAt) > 12 { failures += 1; stream.stop(); startIfNeeded() }
+            case .playing:
+                failures = 0
+                if let last = stream.lastFrameAt, now.timeIntervalSince(last) > 6 { stream.stop(); startIfNeeded() }
+            }
+            if streamClient != ObjectIdentifier(client), stream.status != .idle {
+                stream.stop()
+                startIfNeeded()
+            }
+        }
     }
 }
 
