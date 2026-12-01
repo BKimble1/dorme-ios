@@ -168,6 +168,9 @@ class Coordinator:
                 self.esp["up"] = False
                 self._drop_motion("dorme-linkd went away")
             self.emit_event("link.changed", linkd=ev["up"], esp32=self.esp["up"])
+        elif t == "boot_restored":
+            # 2026-11-30: linkd restarted while the ESP32 kept running; it restored the same boot's BOOT record
+            self.esp["boot"] = ev.get("boot")
         elif t == "subscribed":
             self.esp.update(linkd=True, up=ev.get("link_up", False), ever_up=ev.get("ever_up", False),
                             dry_run=ev.get("dry_run"), boot=ev.get("boot"))
@@ -424,7 +427,70 @@ class Coordinator:
     def face_transient(self, name, seconds=None):
         seconds = seconds or TRANSIENT_DEFAULT.get(name, 1.0)
         self.transient = (name, time.monotonic() + seconds)
-        self.face.set(name, transient_s=seconds)
+        self.face.set(name, transient_s=seconds, sending=self.ai_sending())
+
+    # 2026-11-30: "Hey Dorm-e" listener (listen.py, loopback only). Face looks and stop only; no motion path.
+    VOICE_LOOKS = {"happy": 3.0, "puzzled": 3.0, "sleepy": 8.0, "idle": 0.0,
+                   "thinking": 8.0, "observing": 6.0}     # 2026-12-01: cloud AI (face only)
+
+    def ai_sending(self):
+        """True while dorme-ai says camera/microphone data is leaving the robot (bounded: at most 15 s per flag)."""
+        return time.monotonic() < getattr(self, "ai_sending_until", 0.0)
+
+    async def voice_event(self, ev):
+        kind = ev.get("event")
+        now = time.time()
+        voice = getattr(self, "voice", None) or {"status": "unknown", "reason": None, "last": None}
+        if kind == "status":
+            voice.update(status=str(ev.get("value"))[:20], reason=(str(ev["reason"])[:120] if ev.get("reason") else None))
+        elif kind == "wake":
+            self.face_transient("listening", max(1.0, min(float(ev.get("seconds") or 6.0), 10.0)))
+            voice["last"] = {"at": now, "heard": "wake"}
+        elif kind == "ai":
+            # 2026-12-01: dorme-ai reports external transmission (face shows the blue ring); nothing else
+            self.ai_sending_until = (time.monotonic() + max(0.5, min(float(ev.get("seconds") or 8.0), 15.0))
+                                     if ev.get("sending") else 0.0)
+            voice["ai_sending"] = bool(ev.get("sending"))
+        elif kind == "window_closed":
+            if self.transient and self.transient[0] == "listening":
+                self.transient = None
+        elif kind == "rejected":
+            self.face_transient("puzzled", 1.5)
+            voice["last"] = {"at": now, "heard": "not understood"}
+        elif kind == "expression":
+            look = ev.get("look")
+            if look not in self.VOICE_LOOKS:
+                raise ValueError("unknown look")
+            if look == "idle":
+                self.transient = None
+            else:
+                self.face_transient(look, max(0.5, min(float(ev.get("seconds") or self.VOICE_LOOKS[look]), 10.0)))
+            voice["last"] = {"at": now, "heard": look}
+            self.emit_event("voice", look=look)
+        elif kind == "speaking":
+            # 2026-11-30: the listener is about to play a sound; the face moves with its loudness envelope.
+            if ev.get("stop"):
+                self.speech = None
+            else:
+                env = [max(0.0, min(1.0, float(v))) for v in (ev.get("env") or [])[:600]]
+                rate = int(ev.get("rate") or 25)
+                start = float(ev.get("start") or now)
+                self.speech = {"start": round(start, 3), "rate": rate, "env": env,
+                               "until": start + len(env) / max(rate, 1) + 0.3} if env else None
+                voice["speaking"] = {"name": str(ev.get("name"))[:40], "seconds": ev.get("seconds"), "at": now}
+        elif kind == "audio_status":
+            voice["output"] = {k: ev.get(k) for k in ("output", "device", "reason", "volume", "max_volume", "muted",
+                                                      "voice", "played", "interrupted", "device_errors",
+                                                      "dropped_no_device", "dropped_expired") if k in ev}
+        elif kind == "stop":
+            voice["last"] = {"at": now, "heard": "stop"}
+            self.voice = voice
+            return await self.submit({"id": f"voice-{time.monotonic_ns()}", "name": api.CMD_STOP, "args": {}},
+                                     {"kind": "voice", "id": "voice", "authenticated": True})
+        else:
+            raise ValueError("unknown voice event")
+        self.voice = voice
+        return {"ok": True}
 
     def show_paired_notice(self, phone_name):
         """Everyone near the robot sees that a phone just paired over Bluetooth (the pairing has no code)."""
@@ -647,10 +713,15 @@ class Coordinator:
                 s = self.esp["stat"] or {}
                 direction = {"FF": "F", "RR": "B", "RF": "L", "FR": "R"}.get(s.get("dir")) if name == "moving" else None
                 custom = self.custom_screen() if name == "screen" else None
+                sp = getattr(self, "speech", None)
+                if sp and time.time() > sp["until"]:
+                    sp = self.speech = None
                 self.face.set(name, direction=direction, code=self.pairing_code() if name == "pairing" else None,
                               qr=self.pairing[2] if name == "pairing" and self.pairing else None,
                               note={"text": note["text"], "until": note["until"]} if note else None,
-                              screen=custom["content"] if custom else None, alert=self.face_alert())
+                              screen=custom["content"] if custom else None, alert=self.face_alert(),
+                              speech={k: sp[k] for k in ("start", "rate", "env")} if sp else None,
+                              sending=self.ai_sending())
                 state = self.state()
                 key = json.dumps({k: v for k, v in state.items() if k not in ("seq", "battery", "connection")},
                                  sort_keys=True, default=str)
@@ -752,7 +823,8 @@ class Coordinator:
                          "inputs": s.get("inputs"), "esp_state": s.get("state"),
                          "stat_hz": 10, "camera_clients": getattr(self.camera, "clients", None)}
                         if fresh else None),
-            "peripherals": {"camera": cam, "audio": self.audio.status(), "ble": self.ble.status(), "sonar": sonar},
+            "peripherals": {"camera": cam, "audio": dict(self.audio.status(), voice=getattr(self, "voice", None)),
+                            "ble": self.ble.status(), "sonar": sonar},
             "network": self.network_view(),
             "maintenance": self.maint.view(),
             "health": self.health_view(),

@@ -29,6 +29,7 @@ FACE_MAP = {
     "pairing": "pairing",   # 2026-11-25: big on-screen one-time code (needs the face with the "pairing" state)
     "note": "note",         # 2026-11-26: owner's message + countdown (face state "note", fields text/until)
     "screen": "screen",     # 2026-11-26: owner's own screen (face state "screen", field screen = {bg, layers})
+    "thinking": "thinking", "observing": "observing",   # 2026-12-01: cloud AI waiting / using the camera
 }
 
 
@@ -57,10 +58,12 @@ class FaceAdapter:
             return {"status": "error", "reason": self.error}
         return {"status": "ok", "reason": None}
 
-    def set(self, name, transient_s=None, code=None, qr=None, note=None, direction=None, screen=None, alert=False):
+    def set(self, name, transient_s=None, code=None, qr=None, note=None, direction=None, screen=None, alert=False,
+            speech=None, sending=False):
         """Write the face state if it changed (or needs a refresh). Returns True if written.
         code: six digits shown by the "pairing" state only. screen: {bg, layers} for "screen".
-        alert: the face keeps its look and adds a small amber dot (a fault the app explains)."""
+        alert: the face keeps its look and adds a small amber dot (a fault the app explains).
+        speech: {start (unix s), rate (Hz), env [0..1]} while the robot talks (2026-11-30); the face moves the eyes with it."""
         state = FACE_MAP.get(name, "idle")
         assert state in BOOTSTRAP_FACE_STATES
         if state == "pairing" and not (isinstance(code, str) and code.isdigit() and len(code) == 6):
@@ -80,15 +83,20 @@ class FaceAdapter:
         if state != "screen":
             screen = None
         alert = bool(alert) and state not in ("pairing", "sleepy")
+        sending = bool(sending)
         now = self.clock()
-        if state == "idle" and not alert:
-            if self.last_written in (None, "idle") and not getattr(self, "last_alert", False):
+        if state == "idle" and not alert and not sending:
+            if (self.last_written in (None, "idle") and not getattr(self, "last_alert", False)
+                    and not getattr(self, "last_sending", False)
+                    and speech == getattr(self, "last_speech", None)):
                 return False             # never overwrite a manual `dormectl face` with idle at start
             expires = 0
         else:
             if (state == self.last_written and code == self.last_code and note == self.last_note
                     and direction == getattr(self, "last_dir", None) and screen == getattr(self, "last_screen", None)
                     and alert == getattr(self, "last_alert", False)
+                    and speech == getattr(self, "last_speech", None)
+                    and sending == getattr(self, "last_sending", False)
                     and transient_s is None and now - self.last_write_at < REFRESH_S):
                 return False
             expires = now + (transient_s if transient_s is not None else HOLD_S)
@@ -103,6 +111,10 @@ class FaceAdapter:
             data["alert"] = True
         if screen:
             data["screen"] = screen
+        if speech:
+            data["speech"] = speech
+        if sending:
+            data["sending"] = True
         if note:
             data["text"] = note["text"]
             if note.get("until"):
@@ -111,6 +123,8 @@ class FaceAdapter:
         if written:
             self.last_code, self.last_note, self.last_dir = code, note, direction
             self.last_screen, self.last_alert = screen, alert
+            self.last_speech = speech
+            self.last_sending = sending
         return written
 
     def _write(self, data, state, now):

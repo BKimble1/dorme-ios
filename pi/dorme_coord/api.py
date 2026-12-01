@@ -106,7 +106,7 @@ NOT_MEASURED = ("current", "runtime", "temperature", "motor_rpm", "charging_stat
 
 # ---- face states understood by the installed bootstrap face (dorme_pi_bootstrap/face.py) ----
 BOOTSTRAP_FACE_STATES = ("idle", "listening", "moving", "happy", "puzzled", "low_energy", "sleepy", "fault", "pairing", "note",
-                         "screen")
+                         "screen", "thinking", "observing")   # 2026-12-01: thinking, observing (cloud AI)
 
 # ---- staleness rules the app applies (spec section 8, AUTH values) ----
 STALE_AFTER_MS = 3000
