@@ -66,6 +66,18 @@ struct SettingsView: View {
                     }
                 }
 
+                Section {
+                    NavigationLink {
+                        AIUsageView()
+                    } label: {
+                        Label("AI usage", systemImage: "chart.bar.xaxis")
+                    }
+                } header: {
+                    Text("AI")
+                } footer: {
+                    Text("Requests, tokens, speech and camera use, response times, quotas and spending for Groq, Gemini and OpenRouter. Free tiers only.")
+                }
+
                 Section("Demo") {
                     if store.isDemo {
                         Button("Scenarios") { store.showDemoControls = true; dismiss() }

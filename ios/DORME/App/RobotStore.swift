@@ -371,6 +371,12 @@ final class RobotStore {
     }
 
     func pairedPhones() async -> PairedPhones? { await network?.getJSON("api/v1/pair/phones", as: PairedPhones.self) }
+
+    /// Cloud AI usage (2026-12-01): counts, quotas and timings from the robot; never keys. refresh asks the robot to
+    /// also re-read OpenRouter's key usage (at most once a minute on the robot).
+    func aiUsage(refresh: Bool = false) async -> AIUsageReport? {
+        await network?.getJSON(refresh ? "api/v1/ai/usage/refresh" : "api/v1/ai/usage", as: AIUsageReport.self, timeout: 20)
+    }
     func openBluetoothPairing() async -> Ack { await network?.post("api/v1/pair/open") ?? .failure(nil, "OFFLINE") }
     func forgetPhone(_ id: String) async -> Ack {
         await network?.post("api/v1/pair/forget", body: ["id": id]) ?? .failure(nil, "OFFLINE")

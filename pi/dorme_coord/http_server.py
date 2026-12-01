@@ -40,6 +40,30 @@ class HttpError(Exception):
         self.status = status
 
 
+AI_USAGE_URL = "http://127.0.0.1:59790/v1/usage"
+KEY_MARKERS = ("gsk_", "sk-or-", "AIza")          # Groq, OpenRouter, Google key prefixes
+
+
+def ai_usage(refresh=False, url=None, timeout=12.0):
+    """GET dorme-ai's usage report (loopback). -> (http status, body). A body that looks like it holds a key is
+    withheld (second guard; dorme-ai checks too)."""
+    import urllib.error
+    import urllib.request
+    target = (url or AI_USAGE_URL) + ("?refresh=1" if refresh else "")
+    try:
+        with urllib.request.urlopen(urllib.request.Request(target, headers={"User-Agent": "dorme-coordinator"}),
+                                    timeout=timeout) as r:
+            raw = r.read(2_000_000).decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError, ValueError):
+        return 503, {"error": "The AI service is not running on DORM-E."}
+    if any(m in raw for m in KEY_MARKERS):
+        return 502, {"error": "Usage report withheld: it looked like it contained a key."}
+    try:
+        return 200, json.loads(raw)
+    except ValueError:
+        return 502, {"error": "The AI service sent an unreadable report."}
+
+
 class Request:
     def __init__(self, method, target, headers, body, peer):
         self.method = method
@@ -291,6 +315,15 @@ class ApiServer:
                 raise HttpError(404, "No such phone")
             self.auth.revoke(sid)
             await self._send_json(writer, 200, ack(None, True, result={"forgotten": sid}))
+        elif p == "/api/v1/voice" and m == "POST":
+            # 2026-11-30: the on-robot "Hey Dory" listener (listen.py) only; never reachable from the network.
+            if not (req.is_loopback and "origin" not in req.headers):
+                raise HttpError(403, "Voice events are local to the robot")
+            try:
+                reply = await self.coord.voice_event(req.json())
+            except (ValueError, TypeError) as exc:
+                raise HttpError(400, f"Bad voice event ({exc})")
+            await self._send_json(writer, 200, reply)
         elif p == "/api/v1/stop" and m == "POST":
             await self._command(writer, api.CMD_STOP, {}, source)        # no pairing needed, by design
         elif p == "/api/v1/commands" and m == "POST":
@@ -340,6 +373,13 @@ class ApiServer:
                             (req.peer or ("?",))[0], sorted(k for k in req.headers if k != "authorization"))
             self._require(source)
             await self._websocket(req, reader, writer, source)
+        elif p in ("/api/v1/ai/usage", "/api/v1/ai/usage/refresh") and m == "GET":
+            # 2026-12-01: the app's AI Usage section. Counts, timings and quota numbers from dorme-ai (loopback);
+            # never keys. Paired phones only.
+            self._require(source)
+            status, body = await asyncio.to_thread(ai_usage,
+                                                     p.endswith("/refresh") or req.query.get("refresh") == "1")
+            await self._send_json(writer, status, body)
         elif p.startswith(("/api/v1/system", "/api/v1/network", "/api/v1/remote", "/api/v1/ble/",
                            "/api/v1/maintenance")):
             await self._admin_route(p, m, req, writer, source)
