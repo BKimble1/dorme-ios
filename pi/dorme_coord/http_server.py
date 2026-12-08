@@ -64,6 +64,26 @@ def ai_usage(refresh=False, url=None, timeout=12.0):
         return 502, {"error": "The AI service sent an unreadable report."}
 
 
+AI_MODE_URL = "http://127.0.0.1:59790/v1/mode"
+
+
+def ai_mode(interview=None, url=None, timeout=6.0):
+    """2026-12-08 interview mode: read (interview None) or switch dorme-ai's mode (loopback). -> (status, body)."""
+    import urllib.error
+    import urllib.request
+    data = None if interview is None else json.dumps({"interview": bool(interview)}).encode()
+    req = urllib.request.Request(url or AI_MODE_URL, data=data, method="GET" if data is None else "POST",
+                                 headers={"User-Agent": "dorme-coordinator", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = json.loads(r.read(65536) or b"{}")
+    except (urllib.error.URLError, OSError, ValueError):
+        return 503, {"error": "The AI service is not running on DORM-E."}
+    if not isinstance(body, dict) or not isinstance(body.get("interview"), bool):
+        return 502, {"error": "The AI service sent an unreadable answer."}
+    return 200, {k: body.get(k) for k in ("interview", "since", "followup_s", "held")}
+
+
 class Request:
     def __init__(self, method, target, headers, body, peer):
         self.method = method
@@ -380,6 +400,24 @@ class ApiServer:
             status, body = await asyncio.to_thread(ai_usage,
                                                      p.endswith("/refresh") or req.query.get("refresh") == "1")
             await self._send_json(writer, status, body)
+        elif p == "/api/v1/ai/mode" and m == "GET":
+            # 2026-12-08: interview mode (only the name, or a follow-up right after an answer). Paired phones only.
+            self._require(source)
+            status, body = await asyncio.to_thread(ai_mode)
+            await self._send_json(writer, status, body)
+        elif p == "/api/v1/ai/mode" and m == "POST":
+            self._require(source)
+            on = req.json().get("interview")
+            if not isinstance(on, bool):
+                await self._send_json(writer, 400, ack(None, False, "BAD_REQUEST",
+                                                       message="interview must be true or false."))
+            else:
+                status, body = await asyncio.to_thread(ai_mode, on)
+                if status == 200:
+                    log.info("app %s turned interview mode %s", source.get("id"), "on" if body["interview"] else "off")
+                    await self._send_json(writer, 200, ack(None, True, result=body))
+                else:
+                    await self._send_json(writer, 200, ack(None, False, "UNAVAILABLE", message=body["error"]))
         elif p.startswith(("/api/v1/system", "/api/v1/network", "/api/v1/remote", "/api/v1/ble/",
                            "/api/v1/maintenance")):
             await self._admin_route(p, m, req, writer, source)

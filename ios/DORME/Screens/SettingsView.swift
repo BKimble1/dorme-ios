@@ -66,6 +66,16 @@ struct SettingsView: View {
                     }
                 }
 
+                if store.phase == .connected && !store.isDemo {
+                    Section {
+                        InterviewModeRow()
+                    } header: {
+                        Text("AI")
+                    } footer: {
+                        Text("Dorm-e answers only when you say “Hey Dorm-e”, or a follow-up within 8 seconds of its answer. No chat starters, greetings, questions back, sounds, room listening or personal memories. Alarms and reminders wait until you turn it off; timers you ask for still ring.")
+                    }
+                }
+
                 Section {
                     NavigationLink {
                         AIUsageView()
@@ -73,7 +83,7 @@ struct SettingsView: View {
                         Label("AI usage", systemImage: "chart.bar.xaxis")
                     }
                 } header: {
-                    Text("AI")
+                    if store.phase != .connected || store.isDemo { Text("AI") }
                 } footer: {
                     Text("Requests, tokens, speech and camera use, response times, quotas and spending for Groq, Gemini and OpenRouter. Free tiers only.")
                 }
@@ -99,6 +109,60 @@ struct SettingsView: View {
                     let action = confirm ?? "reboot"
                     Task { note = (await store.power(action)).ok ? "Done" : "Refused" }
                 }
+            }
+        }
+    }
+}
+
+/// Interview mode switch (2026-12-08). Shows the robot's real mode: read when the row appears, and after a switch
+/// the mode the robot reports back (on failure the switch goes back and says why).
+struct InterviewModeRow: View {
+    @Environment(RobotStore.self) private var store
+    @State private var on = false
+    @State private var known = false
+    @State private var busy = false
+    @State private var problem: String?
+
+    var body: some View {
+        Toggle(isOn: Binding(get: { on }, set: { change($0) })) {
+            Label("Interview mode", systemImage: "mic.fill")
+        }
+        .disabled(!known || busy)
+        .accessibilityIdentifier("interviewModeToggle")
+        .task { await load() }
+        if busy {
+            Text(on ? "Turning on…" : "Turning off…").font(.footnote).foregroundStyle(.secondary)
+        } else if let problem {
+            Text(problem).font(.footnote).foregroundStyle(.red)
+        } else if known && on {
+            Text("On: Dorm-e only answers its name and quick follow-ups.").font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func load() async {
+        if let mode = await store.aiMode() {
+            on = mode.interview
+            known = true
+            problem = nil
+        } else {
+            known = false
+            problem = "Can't read the mode from DORM-E. Is its AI service running?"
+        }
+    }
+
+    private func change(_ value: Bool) {
+        let old = on
+        on = value
+        busy = true
+        Task {
+            let ack = await store.setInterviewMode(value)
+            busy = false
+            if ack.ok {
+                on = ack.result.lookup("interview")?.bool ?? value
+                problem = nil
+            } else {
+                on = old
+                problem = ack.message.isEmpty ? "DORM-E did not switch modes." : ack.message
             }
         }
     }

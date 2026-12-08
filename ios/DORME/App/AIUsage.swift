@@ -1,5 +1,14 @@
 import Foundation
 
+/// Interview mode (GET/POST /api/v1/ai/mode, 2026-12-08): while on, Dorm-e answers only when called by name, or a
+/// follow-up said within `followupS` seconds of its answer. Mirrors pi/dorme_ai/service.py Service.mode().
+struct AIMode: Decodable {
+    var interview: Bool
+    var since: Double?
+    var followupS: Double?
+    var held: Int?
+}
+
 /// The robot's AI usage report (GET /api/v1/ai/usage, 2026-12-01). Mirrors pi/dorme_ai/report.py.
 /// Counts, timings and quota numbers only: the robot never sends API keys or the words of a conversation.
 /// Every field is optional so an older or newer robot never breaks decoding (keys arrive snake_case and are

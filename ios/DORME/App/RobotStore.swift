@@ -377,6 +377,14 @@ final class RobotStore {
     func aiUsage(refresh: Bool = false) async -> AIUsageReport? {
         await network?.getJSON(refresh ? "api/v1/ai/usage/refresh" : "api/v1/ai/usage", as: AIUsageReport.self, timeout: 20)
     }
+
+    /// Interview mode (2026-12-08): read it, or switch it (the robot answers with the mode it is now in).
+    func aiMode() async -> AIMode? {
+        await network?.getJSON("api/v1/ai/mode", as: AIMode.self, timeout: 8)
+    }
+    func setInterviewMode(_ on: Bool) async -> Ack {
+        await network?.post("api/v1/ai/mode", body: ["interview": on], timeout: 10) ?? .failure(nil, "OFFLINE")
+    }
     func openBluetoothPairing() async -> Ack { await network?.post("api/v1/pair/open") ?? .failure(nil, "OFFLINE") }
     func forgetPhone(_ id: String) async -> Ack {
         await network?.post("api/v1/pair/forget", body: ["id": id]) ?? .failure(nil, "OFFLINE")
